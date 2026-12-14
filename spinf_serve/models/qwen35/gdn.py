@@ -44,7 +44,8 @@ def _fwd_h_indexed(
     STORE_FINAL_STATE: tl.constexpr,
 ):
     # fla's kernel for K = 128 (two 64-row halves), state [K, V], USE_G, varlen, SAVE_NEW_VALUE; + h0_idx / ht_idx
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_v, i_nh = tl.program_id(0), tl.program_id(2) * HV + tl.program_id(1)  # (V block, head, segment): a 2-D grid's
+    # second axis is capped at 65,535, which n * HV passes at 1,366 segments (a batch of many short option branches)
     i_n, i_h = i_nh // HV, i_nh % HV
     bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
     T = eos - bos
@@ -127,7 +128,7 @@ def chunked(q, k, v, g, beta, scale, cu, cu_cpu, h0=None, h0_idx=None, ht=None, 
     h = k.new_empty(1, NT, HV, K, V)
     v_new = torch.empty_like(u)
     BV = 64
-    _fwd_h_indexed[(triton.cdiv(V, BV), N * HV)](
+    _fwd_h_indexed[(triton.cdiv(V, BV), HV, N)](
         k, u, w, v_new, g, h, h0, h0_idx, ht, ht_idx, cu, offs, T, H=H, HV=HV, K=K, V=V, BT=chunk_size, BV=BV, num_warps=4, num_stages=2
     )
     return chunk_fwd_o(q=q, k=k, v=v_new, h=h, g=g, scale=scale, cu_seqlens=cu, chunk_indices=ci, chunk_size=chunk_size)
@@ -162,7 +163,8 @@ def _recurrent(
 ):
     # token t of the call reads row t of q k v g beta (row strides sq, sv, sg) or, with USE_IDX, row idx[t] of the stream
     # tensors themselves, and writes o at the same row (o [rows, HV, V] contiguous)
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_v, i_nh = tl.program_id(0), tl.program_id(2) * HV + tl.program_id(1)  # (V block, head, segment): a 2-D grid's
+    # second axis is capped at 65,535, which n * HV passes at 1,366 segments (a batch of many short option branches)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     bos, eos = tl.load(cu + i_n).to(tl.int64), tl.load(cu + i_n + 1).to(tl.int64)
@@ -205,7 +207,7 @@ def recurrent(q, k, v, g, beta, scale, cu, n, h0=None, h0_idx=None, ht=None, ht_
         o = torch.empty_like(v)
     assert o.is_contiguous() and q.stride(1) == k.stride(1) and g.stride(1) == beta.stride(1)
     BV = RECURRENT["bv"]
-    _recurrent[(triton.cdiv(V, BV), n * HV)](
+    _recurrent[(triton.cdiv(V, BV), HV, n)](
         q,
         k,
         v,
