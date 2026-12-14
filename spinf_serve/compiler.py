@@ -93,6 +93,24 @@ def _tok(tok, texts: list[str], special: bool) -> list[list[int]]:
     return tok(texts, add_special_tokens=special, split_special_tokens=True)["input_ids"] if texts else []
 
 
+def bos_ids(tok) -> list[int]:
+    """the beginning-of-sequence prefix of every text: what the tokenizer adds to an empty text; when it adds nothing but
+    defines a bos token (a checkpoint shipped with add_bos_token false), that token; nothing on a model without one (Qwen)"""
+    ids = _tok(tok, [""], True)[0]
+    bos = getattr(tok, "bos_token_id", None)
+    return ids if ids or bos is None else [bos]
+
+
+def raw_prompt_ids(tok, prompts: list[str]) -> list[list[int]]:
+    """raw prompts (the trusted score path) -> ids, the tokenizer's special tokens honoured; a bos the tokenizer defines
+    but does not add is added, unless the prompt already starts with it (a rendered chat template carries its own)"""
+    ids = tok(prompts, add_special_tokens=True)["input_ids"]
+    bos = bos_ids(tok)
+    if bos and not _tok(tok, [""], True)[0]:
+        ids = [p if p[: len(bos)] == bos else bos + p for p in ids]
+    return ids
+
+
 @dataclass
 class Content:
     ids: list[int]  # <bos> + the content's tokens (media as marker + placeholders + marker)
@@ -273,7 +291,7 @@ def compile_request(
             s = specs[id(q)] = _spec(tok, q, param, sc.case_insensitive, sc.empty_floor, lim, q.group in pack_groups)
         return s
 
-    bos = _tok(tok, [""], True)[0]
+    bos = bos_ids(tok)
     ids_seen = set()
     contents: list[Content] = []
     for i, inp in enumerate(req.inputs):

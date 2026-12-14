@@ -169,6 +169,45 @@ class NoBosTok(WordTok):
         return super().__call__(text, False, split_special_tokens)
 
 
+class UnaddedBosTok(NoBosTok):
+    """a tokenizer that defines <bos> but is configured not to add it (a Gemma fine-tune shipped with add_bos_token false);
+    a literal "<bos>" at the start of a text is the special token unless the text is split"""
+
+    bos_token_id = 1
+
+    def __call__(self, text, add_special_tokens=True, split_special_tokens=False):
+        if isinstance(text, list):
+            return {"input_ids": [self(t, add_special_tokens, split_special_tokens)["input_ids"] for t in text]}
+        if text.startswith("<bos>") and not split_special_tokens:
+            return {"input_ids": [1] + self.ids(text[5:])}
+        return super().__call__(text, add_special_tokens, split_special_tokens)
+
+
+def first_ids(c):
+    """the token ids the first input's first prompt starts with"""
+    _, _, tree = c.items[0]
+    return tree.prefix
+
+
+def test_bos_comes_from_the_tokenizer_or_its_defined_bos_token():
+    assert compiler.bos_ids(WordTok()) == [1]
+    assert compiler.bos_ids(NoBosTok()) == []
+    assert compiler.bos_ids(UnaddedBosTok()) == [1]
+    r = req(scoring={"queries": [{"id": "dir", "template": "\nGo{?}", "options": [" up", " down"]}]})
+    for tok in (WordTok(), UnaddedBosTok()):
+        assert first_ids(compiler.compile_request(r, tok, 16384))[:1] == [1]
+    assert first_ids(compiler.compile_request(r, NoBosTok(), 16384))[:1] != [1]
+
+
+def test_raw_prompts_get_the_unadded_bos_once():
+    tok = UnaddedBosTok()
+    want = [1] + tok.ids("Go up")
+    assert compiler.raw_prompt_ids(tok, ["Go up"]) == [want]  # added
+    assert compiler.raw_prompt_ids(tok, ["<bos>Go up"]) == [want]  # carried by the prompt: not doubled
+    assert compiler.raw_prompt_ids(WordTok(), ["Go up"]) == [want]  # the same as a tokenizer that adds it
+    assert compiler.raw_prompt_ids(NoBosTok(), ["Go up"]) == [tok.ids("Go up")]  # a model without bos: none
+
+
 def test_empty_floor_needs_text_without_bos():
     bare = req(scoring={"queries": [{"id": "dir", "template": "{?}", "options": [" up", " down"]}]})
     compiler.compile_request(bare, WordTok(), 16384)  # with <bos> the floor read is "<bos> option": fine

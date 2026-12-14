@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from spinf_serve.compiler import raw_prompt_ids
 from spinf_serve.config import EngineConfig
 from spinf_serve.extract import ExtractJob
 from spinf_serve.media import Image
@@ -152,7 +153,7 @@ class Scorer:
         return ids
 
     def trees(self, job: Job) -> list[tuple[int, Tree]]:
-        prompt_ids = self.tok(job.prompts, add_special_tokens=True)["input_ids"]
+        prompt_ids = raw_prompt_ids(self.tok, job.prompts)
         option_ids = [[self.option_ids(o) for o in opts] for opts in job.options]
         try:
             return split_trees(prompt_ids, option_ids, self.budget)
