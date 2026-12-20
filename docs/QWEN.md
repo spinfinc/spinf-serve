@@ -472,7 +472,44 @@ slots), 16 inputs x 10 slots = 74 s, 8 inputs with 12 images and 10 slots each =
 service's is 30 s per engine call) caps the slots per request accordingly, or gives extraction requests a longer one; the
 per-content limits (10 slots, 64 tokens, 16k content) and images need no change on 24 GB.
 
-## 12. Open
+## 12. The rotated scheme: every linear through cuBLASLt (2026-12-20, `QwenOptions.rotate`)
+
+What was left on the GEMM side after §7 was the block-scaled Triton kernel on down_proj, out_proj and o_proj (29 % of the forward
+at ~340 TOPS against cuBLASLt's ~560: their activation outliers move from token to token, so neither a per-token scale nor a fixed
+set of exact channels was accurate enough). The card itself has nothing faster for int8: a register-only `mma.sync` sweep gives
+fp16 343, int8 687 and int4 1,426 TOPS (Ada does have int4 tensor cores at twice int8), but int4 activations err 8-12 % on every
+linear against 1.2-1.7 % for the int8 schemes, with or without rotation or exact channels: not for a precision product.
+
+The fix for the three is a **blockwise Hadamard rotation**: per 128 input channels, x' = x S and W' = W S with S a +-1 Hadamard
+matrix (`i8gemm._fwht`, a 7-stage add / subtract butterfly in registers, no multiplies; (x S)(W S)^T = 128 x W^T, the 1 / 128
+folded into the epilogue's scale, exact). A token's outlier spreads over its block, and a per-token int8 scale over the rotated
+row is as accurate as the block scale: on real activations (2,048 rows of a ragtruth stream, 12 layers; relative output error vs
+the exact int4 weights) down_proj 1.21 % (block scheme 1.70), out_proj 1.15 % (1.51), o_proj 1.44 % (1.26). The rotated row
+then runs cuBLASLt (`torch._int_mm`) like the norm-fed linears; the weights are rotated and re-rounded to int8 per output channel
+in the per-call dequant kernel (`_dequant_rot`, the per-channel scales of the rotated weight fixed at load, `rot_scales`). The
+MLP's glu epilogue writes silu(gate) x up as fp16 / 64 (`split_glu_h`) because the per-token scale needs the whole row, and the
+rotated quantizer (`quantize_rot`, two passes over the row at 85 % of the card's bandwidth) reads it. Row-wise quantizer, exact
+int32 accumulation: a row's result is bit-identical whatever the stream length (checked at 5,000 / 12,000 / 16,384 rows), so
+batch invariance holds as before; the kernels match their fp64 references to one bf16 ulp.
+
+| | i8 (§7.4, production) | **i8 rotate** |
+|---|---|---|
+| 16k ragtruth stream (16,111 real tokens) | 2.574 s, 6,259 tok/s | **2.463 s, 6,540 tok/s (-4.3 %)** |
+| 24 ragtruth streams | 58.3 s | **55.6 s (-4.6 %)** |
+| the 11 decision sets, 2,211 jobs (1.34 M packed tokens) | 217.8 s, 6,152 tok/s | **210.2 s, 6,377 tok/s (-3.5 %)** |
+| vs exact bf16, 4,786 reads: mean \|d logprob\| / p99 | 0.131 / 0.52 | **0.102 / 0.52** |
+| top option as bf16 | 98.66 % | 98.62 % |
+| two-option log-odds drift, mean / p95 | 0.123 / 0.32 | **0.119 / 0.33** |
+| profile of the stream | `_int_mm` 34 %, Triton block GEMM 28 %, glu epilogue 7.6 % | `_int_mm` 51 %, glu epilogue 8.6 %, `_quant_rot` 5.9 %, `_epilogue_plain` 2.6 %, `_dequant_rot` 0.7 % |
+| peak memory | 18.2 GiB | 18.4 GiB |
+
+The GEMMs themselves gain 0.33 s on the stream; the fp16 round trip of the glu output and its rotated quantizer pass give 0.2 s
+back, hence -4.5 % net where the "every linear on cuBLASLt" ceiling (measured with fake outlier sets) was -8 %. Off by default
+(`rotate=0`): the numerics move at the rounding level (0.1 mean |d logprob| vs the i8 of §7, the same distance each has from
+bf16), so it is a fingerprint change for a deployment. What remains on this card: the int32 round trip of the epilogues (~11 %)
+needs a CUTLASS int8 GEMM with a fused epilogue; `_int_mm` is at 85 % of the hardware.
+
+## 13. Open
 
 - The block GEMM of down / out / o_proj (Triton, ~335 TOPS) against cuBLASLt's ~580: the remaining GEMM-side lever (§7.4).
 - The decode step: the w4 kernel at half the card's bandwidth, the ~6,600 small kernels (a compiled step), the lm head read per

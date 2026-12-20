@@ -405,3 +405,210 @@ def tune(shapes, M: int, device) -> dict:
         del x8, w8, sx, sw
     torch.cuda.empty_cache()
     return out
+
+
+# ------------------------------------------------------------------------- the rotated scheme (cuBLASLt on every linear)
+# For a linear whose activation outliers move from token to token (down_proj, out_proj, o_proj: the top 128 channels hold only
+# 28-57 % of the per-token maxima), neither a per-token scale nor a fixed set of exact channels is accurate enough, and the
+# block-scaled Triton GEMM (~340 TOPS) carried them. A blockwise Hadamard rotation of the input channels spreads a token's
+# outliers over its block before the per-token quantizer: x' = x S, W' = W S with S a +-1 Hadamard matrix per HAD-channel block
+# (_fwht, adds only; (x S)(W S)^T = HAD x W^T, the 1 / HAD folded into the epilogue's scale, exact), then cuBLASLt's int8 GEMM (~560 TOPS)
+# on both sides. Measured on real activations (research/qwen_speed/quant_sim.py): the rotated per-token scheme errs 1.2-1.5 %
+# where the block scheme errs 1.3-1.7 %. Row-wise quantizer + exact int32 accumulation: batch-invariant like the split scheme.
+HAD = 128  # channels per rotation block (= BLK: one glu-epilogue tile, and every Qwen3.8 K is a multiple of it)
+HAD_STAGES = 7  # log2(HAD)
+_HAD_MATS: dict = {}
+
+
+@triton.jit
+def _fwht(v, BM: tl.constexpr, B: tl.constexpr, STAGES: tl.constexpr):
+    # the +-1 Walsh-Hadamard transform of each row of v [BM, B] fp32, constant-geometry form (Pease): STAGES times, pair element i
+    # with i + B / 2 and write (a + b, a - b) interleaved. Any fixed order of the Hadamard rows will do as long as the activations
+    # and the weights (_quant_rot, _dequant_rot) take the same one; the per-row absmax (rot_scales) is order-free. Adds only.
+    for _ in tl.static_range(STAGES):
+        v2 = tl.permute(tl.reshape(v, [BM, 2, B // 2]), (0, 2, 1))  # [BM, B / 2, 2]: (i, i + B / 2)
+        a, b = tl.split(v2)
+        v = tl.reshape(tl.join(a + b, a - b), [BM, B])
+    return v
+
+
+def fwht_rows(v: torch.Tensor) -> torch.Tensor:
+    """the kernels' transform in torch (the reference of the GPU tests): v [..., K] fp32 -> per HAD block, Pease order"""
+    shape = v.shape
+    v = v.reshape(-1, shape[-1] // HAD, HAD)
+    for _ in range(HAD_STAGES):
+        v2 = v.view(v.shape[0], v.shape[1], 2, HAD // 2).transpose(-1, -2)
+        a, b = v2[..., 0], v2[..., 1]
+        v = torch.stack([a + b, a - b], -1).reshape(v.shape[0], v.shape[1], HAD)
+    return v.reshape(shape)
+
+
+def hadamard_pm1(n: int, device) -> torch.Tensor:
+    """the n x n Sylvester-Hadamard matrix with +-1 entries (n a power of two), fp32, cached per device"""
+    key = (n, str(device))
+    h = _HAD_MATS.get(key)
+    if h is None:
+        h = torch.ones(1, 1, dtype=torch.float32)
+        while h.shape[0] < n:
+            h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+        assert h.shape[0] == n, f"hadamard: {n} is not a power of two"
+        h = _HAD_MATS[key] = h.to(device).contiguous()
+    return h
+
+
+def rotate_rows(w: torch.Tensor) -> torch.Tensor:
+    """w [N, K] fp32 -> w S per HAD block (exact fp32 matmul with +-1 entries; load-time only)"""
+    N, K = w.shape
+    assert K % HAD == 0
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        return (w.view(N, K // HAD, HAD) @ hadamard_pm1(HAD, w.device)).view(N, K)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+
+
+def rot_scales(q, s, G=32):
+    """the per-output-channel int8 scales of the rotated weight: (sw [N] fp32 = absmax_k (W S)[n, k] / 127, inv [N] = 127 / absmax);
+    the weight dequantized exactly in fp32 for this (load time)"""
+    N, K2 = q.shape
+    K = 2 * K2
+    w = torch.stack([(q & 15), (q >> 4)], -1).view(N, -1).float() - 8.0  # low nibble = the even column
+    w = (w.view(N, K // G, G) * s.float()[:, :, None]).view(N, K)
+    amax = rotate_rows(w).abs().amax(1).clamp_(min=1e-12)
+    return amax / 127.0, 127.0 / amax
+
+
+@triton.jit
+def _dequant_rot(q, s, inv, out, N, K, G: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr):
+    # out [N, K] int8 = round(((q - 8) s_g) S inv_n) per BK-block of K: the int4 weight dequantized, rotated by S [BK, BK] (+-1,
+    # fp32, exact products) and re-rounded to int8 per output channel
+    pid_n, pid_k = tl.program_id(0), tl.program_id(1)
+    on = pid_n * BN + tl.arange(0, BN)
+    oj = pid_k * (BK // 2) + tl.arange(0, BK // 2)  # byte columns
+    mn = on < N
+    b = tl.load(q + on[:, None].to(tl.int64) * (K // 2) + oj[None, :], mask=mn[:, None], other=0)
+    grp = (2 * oj) // G
+    sg = tl.load(s + on[:, None].to(tl.int64) * (K // G) + grp[None, :], mask=mn[:, None], other=0.0).to(tl.float32)
+    lo = ((b & 15).to(tl.float32) - 8.0) * sg
+    hi = ((b >> 4).to(tl.float32) - 8.0) * sg
+    w = tl.interleave(lo, hi)  # [BN, BK] fp32, even columns from the low nibbles
+    ok = tl.arange(0, BK)
+    r = _fwht(w, BN, BK, STAGES) * tl.load(inv + on, mask=mn, other=0.0)[:, None]
+    okk = pid_k * BK + ok
+    tl.store(out + on[:, None].to(tl.int64) * K + okk[None, :], tl.clamp(_round(r), -127.0, 127.0).to(tl.int8), mask=mn[:, None])
+
+
+def dequant_rot(q, s, inv, G=32):
+    """GPTQ int4 rows q [N, K / 2] uint8, s [N, K / G] fp16, inv [N] (rot_scales) -> the rotated int8 weight [N, K]"""
+    N, K2 = q.shape
+    K = 2 * K2
+    out = torch.empty(N, K, dtype=torch.int8, device=q.device)
+    BN = 32
+    _dequant_rot[(triton.cdiv(N, BN), K // HAD)](q, s, inv, out, N, K, G=G, BN=BN, BK=HAD, STAGES=HAD_STAGES, num_warps=4)
+    return out
+
+
+@triton.jit
+def _quant_rot(x, x8, sx, M, K, sxm, BM: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr):
+    # per row: r = x S per BK-block (S +-1 fp32, exact products), scale = absmax_k r / 127, x8 = round(r / scale); two passes over
+    # the row (the rotation is recomputed rather than stored)
+    pid = tl.program_id(0)
+    om = pid * BM + tl.arange(0, BM)
+    mm = om < M
+    ok = tl.arange(0, BK)
+    amax = tl.zeros([BM], dtype=tl.float32)
+    for kb in range(0, K // BK):
+        v = tl.load(x + om[:, None].to(tl.int64) * sxm + (kb * BK + ok)[None, :], mask=mm[:, None], other=0.0).to(tl.float32)
+        r = _fwht(v, BM, BK, STAGES)
+        amax = tl.maximum(amax, tl.max(tl.abs(r), 1))
+    sc = tl.maximum(amax, 1e-12) / 127.0
+    tl.store(sx + om, sc, mask=mm)
+    for kb in range(0, K // BK):
+        v = tl.load(x + om[:, None].to(tl.int64) * sxm + (kb * BK + ok)[None, :], mask=mm[:, None], other=0.0).to(tl.float32)
+        r = _fwht(v, BM, BK, STAGES)
+        tl.store(x8 + om[:, None].to(tl.int64) * K + (kb * BK + ok)[None, :], _round(r / sc[:, None]).to(tl.int8), mask=mm[:, None])
+
+
+def quantize_rot(x):
+    """x [M, K] (bf16 / fp16 / fp32) -> (int8 [M, K] of the rotated row, per-token scales [M] fp32)"""
+    M, K = x.shape
+    assert K % HAD == 0 and x.stride(1) == 1
+    x8 = torch.empty(M, K, dtype=torch.int8, device=x.device)
+    sx = torch.empty(M, dtype=torch.float32, device=x.device)
+    BM = 16  # 16 rows x 2 warps: 85 % of the card's bandwidth on the two passes (research/qwen_speed/tune_quant_rot.py)
+    _quant_rot[(triton.cdiv(M, BM),)](x, x8, sx, M, K, x.stride(0), BM=BM, BK=HAD, STAGES=HAD_STAGES, num_warps=2)
+    return x8, sx
+
+
+@triton.jit
+def _epilogue_plain(acc, sx, sw, out, M, N, c, BM: tl.constexpr, BN: tl.constexpr):
+    # out[m, n] = acc[m, n] sx[m] sw[n] c (c = the rotation's 1 / HAD times the input pre-scale, exact powers of two)
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    om = pid_m * BM + tl.arange(0, BM)
+    on = pid_n * BN + tl.arange(0, BN)
+    mm = om < M
+    mn = on < N
+    m2 = mm[:, None] & mn[None, :]
+    a = tl.load(acc + om[:, None].to(tl.int64) * N + on[None, :], mask=m2, other=0).to(tl.float32)
+    y = a * (tl.load(sx + om, mask=mm, other=0.0) * c)[:, None] * tl.load(sw + on, mask=mn, other=0.0)[None, :]
+    tl.store(out + om[:, None].to(tl.int64) * N + on[None, :], y.to(tl.bfloat16), mask=m2)
+
+
+def rot_linear(x, q, s, inv, sw, in_scale: float = 1.0):
+    """the rotated W8A8 linear: x [M, K] (its values times in_scale, see split_glu_h) -> [M, N] bf16 through cuBLASLt"""
+    x8, sx = quantize_rot(x)
+    w8t = dequant_rot(q, s, inv).t()
+    M, N = x8.shape[0], w8t.shape[1]
+    out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+    BM, BN = 64, 128
+    chunks = row_chunks(M)
+    acc_buf = torch.empty(chunks[0][1], N, dtype=torch.int32, device=x.device)
+    c = in_scale / HAD
+    for m0, m1 in chunks:
+        acc = torch._int_mm(x8[m0:m1], w8t, out=acc_buf[: m1 - m0])
+        _epilogue_plain[(triton.cdiv(m1 - m0, BM), triton.cdiv(N, BN))](
+            acc, sx[m0:], sw, out[m0:], m1 - m0, N, c, BM=BM, BN=BN, num_warps=4
+        )
+    return out
+
+
+H_PRESCALE = 1.0 / 64  # split_glu_h writes h / 64 in fp16: headroom for large silu(g) u values; undone exactly in rot_linear's c
+
+
+@triton.jit
+def _epilogue_glu_h(acc, sx, sw, xo, wo, out, M, I, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    # the gate_up epilogue fused with silu(gate) * up, written as fp16 h / 64 (the rotated quantizer needs whole rows: quantize_rot)
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    om = pid_m * BM + tl.arange(0, BM)
+    on = pid_n * BN + tl.arange(0, BN)
+    od = tl.arange(0, D)
+    mm = om < M
+    rows = om[:, None].to(tl.int64) * (2 * I)
+    s_m = tl.load(sx + om, mask=mm, other=0.0)[:, None]
+    xt = tl.load(xo + om[:, None].to(tl.int64) * D + od[None, :], mask=mm[:, None], other=0.0)
+    g = tl.load(acc + rows + on[None, :], mask=mm[:, None], other=0).to(tl.float32) * s_m * tl.load(sw + on)[None, :]
+    g += tl.dot(xt, tl.load(wo + on[None, :].to(tl.int64) * D + od[:, None]))
+    u = tl.load(acc + rows + (I + on)[None, :], mask=mm[:, None], other=0).to(tl.float32) * s_m * tl.load(sw + I + on)[None, :]
+    u += tl.dot(xt, tl.load(wo + (I + on)[None, :].to(tl.int64) * D + od[:, None]))
+    h = g * tl.sigmoid(g) * u
+    tl.store(out + om[:, None].to(tl.int64) * I + on[None, :], (h * (1.0 / 64)).to(tl.float16), mask=mm[:, None])
+
+
+def split_glu_h(x, q, s, inv_sw, sw, keep, out_idx, w_out):
+    """gate_up_proj (split scheme) with silu(gate) * up in the epilogue -> h / 64 as fp16 [M, I], the input of rot_linear(in_scale=64)"""
+    x8, sx, xo = quantize_tok(x, keep, out_idx)
+    w8t = dequant(q, s, inv_sw).t()
+    M, N = x8.shape[0], w8t.shape[1]
+    I = N // 2
+    assert N % 2 == 0 and I % BLK == 0
+    out = torch.empty(M, I, dtype=torch.float16, device=x.device)
+    BM, BN, warps = GLU_TILE["BM"], GLU_TILE["BN"], GLU_TILE["warps"]
+    chunks = row_chunks(M)
+    acc_buf = torch.empty(chunks[0][1], N, dtype=torch.int32, device=x.device)
+    for m0, m1 in chunks:
+        acc = torch._int_mm(x8[m0:m1], w8t, out=acc_buf[: m1 - m0])
+        _epilogue_glu_h[(triton.cdiv(m1 - m0, BM), I // BN)](
+            acc, sx[m0:], sw, xo[m0:], w_out, out[m0:], m1 - m0, I, D=w_out.shape[1], BM=BM, BN=BN, num_warps=warps
+        )
+    return out

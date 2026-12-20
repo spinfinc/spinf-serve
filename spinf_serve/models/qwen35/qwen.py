@@ -48,6 +48,8 @@ MIN_STREAM = {"f16": 5248}  # per linear mode, see build_model (i8: none needed;
 # i8 with an outlier table (per linear, the input channels whose activation outliers sit in fixed positions): these linears run the
 # cuBLASLt scheme (i8gemm.split_linear); the others the block-scaled Triton GEMM
 SPLIT_LINEARS = ("in_proj_qkvz", "qkv_proj", "gate_up_proj")
+# i8 with QwenOptions.rotate: the linears on the rotated per-token scheme (i8gemm.rot_linear) instead of the block-scaled GEMM
+ROT_LINEARS = ("down_proj", "out_proj", "o_proj")
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,11 @@ class QwenOptions:
     # the Gated DeltaNet's in_proj epilogue runs the short conv, silu and the q / k l2 norm (i8gemm.split_gdn_in): the gather +
     # conv pass and the norm pass go
     fuse_gdn: bool = True
+    # i8 rotate: down_proj, out_proj and o_proj (token-dependent outliers: no fixed exact channels, so far the block-scaled Triton
+    # GEMM at ~340 TOPS) run per-token int8 through cuBLASLt after a blockwise Hadamard rotation of their input channels
+    # (i8gemm.rot_linear, HAD = 128): as accurate as the block scheme (quant_sim: 1.2-1.5 % vs 1.3-1.7 %), row-wise, so still
+    # batch-invariant; the MLP's glu epilogue then writes silu(gate) * up in fp16 for the rotated quantizer (split_glu_h)
+    rotate: bool = False
     # how the Gated DeltaNet layers run a stream's segments (TreePlan.path):
     #   levels   fla's chunk kernel per level, the parents' states gathered into per-segment copies (3 MiB each, calls of at most
     #            96); every segment chunked (64-token chunks, one state snapshot per chunk)
@@ -312,6 +319,8 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
     i8gemm.split_glu_q = torch.compiler.disable(i8gemm.split_glu_q)
     i8gemm.linear_q = torch.compiler.disable(i8gemm.linear_q)
     i8gemm.split_gdn_in = torch.compiler.disable(i8gemm.split_gdn_in)
+    i8gemm.rot_linear = torch.compiler.disable(i8gemm.rot_linear)
+    i8gemm.split_glu_h = torch.compiler.disable(i8gemm.split_glu_h)
     outliers = qopts.outliers  # i8: the split scheme's channels, set by a research script or the revision's table
     if mode == "i8" and outliers is None:
         table = load_outliers_table(cfg.model_id, model_dir)
@@ -396,6 +405,7 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
             self.name = ""  # the projection's name (in_proj_qkvz, out_proj, qkv_proj, o_proj, gate_up_proj, down_proj)
             self.out16 = False  # f16 mode: return the GEMM's fp16 output as is (else bf16, the model dtype)
             self.split = False  # i8: the cuBLASLt scheme with the outlier channels exact (set_split)
+            self.rot = False  # i8: the rotated per-token scheme (set_rot, QwenOptions.rotate)
             if mode == "i8":  # the int8 weight scale per output channel (int8 rows are made per call: i8gemm.dequant)
                 if G != 32:
                     raise RuntimeError(f"qwen: mode i8 is written for group 32 (got {G})")
@@ -418,6 +428,16 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
             self.register_buffer("out_idx", out_idx)
             self.split = True
 
+        def set_rot(self):
+            """i8, the rotated scheme (i8gemm.rot_linear): the input channels rotated by the +-1 Hadamard matrix per HAD block on
+            both sides, per-token int8 activations, int8 weights per output channel over the rotated columns (rot_scales)"""
+            if self.extra is not None:
+                raise RuntimeError("qwen: the rotated scheme has no extra rows (set_extra is for in_proj_qkvz)")
+            sw, inv = i8gemm.rot_scales(self.q, self.s, G)
+            self.register_buffer("sw_rot", sw)
+            self.register_buffer("inv_rot", inv)
+            self.rot = True
+
         def set_extra(self, w):
             """bf16 rows [E, in] appended to the output (the Gated DeltaNet's b / a projections): in f16 / bf16 / i8 they ride in
             the same GEMM (a separate N = 96 GEMM changes kernel with the stream length: not batch-invariant)"""
@@ -436,7 +456,9 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
             x2 = x.reshape(-1, x.shape[-1])
             ex = self.extra is not None
             if mode == "i8":  # int8 tensor cores: weights per output channel, activations per token and 128-block
-                if self.split:  # (or per token with the outlier channels exact, cuBLASLt: i8gemm.split_linear)
+                if self.rot:  # (or per token after the Hadamard rotation, cuBLASLt: i8gemm.rot_linear)
+                    y = i8gemm.rot_linear(x2, self.q, self.s, self.inv_rot, self.sw_rot)
+                elif self.split:  # (or per token with the outlier channels exact, cuBLASLt: i8gemm.split_linear)
                     ext = (self.extra8, self.sw_ext, self.w_out_ext) if ex else ()
                     y = i8gemm.split_linear(x2, self.q, self.s, self.inv_sw, self.sw, self.keep, self.out_idx, self.w_out, *ext)
                 elif ex:
@@ -706,10 +728,14 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
     class MLP(nn.Module):
         def forward(self, x):
             gp, dp = self.gate_up_proj, self.down_proj
-            if mode == "i8" and gp.split and qopts.fuse_glu:  # silu x mul and the quantizer in the epilogue
+            if mode == "i8" and gp.split and qopts.fuse_glu:  # silu x mul (and the quantizer) in the epilogue
                 x2 = x.reshape(-1, x.shape[-1])
-                h8, sh = i8gemm.split_glu_q(x2, gp.q, gp.s, gp.inv_sw, gp.sw, gp.keep, gp.out_idx, gp.w_out)
-                y = i8gemm.linear_q(h8, sh, dp.q, dp.s, dp.inv_sw, dp.sw)
+                if dp.rot:  # h / 64 in fp16, then the rotated per-token quantizer and cuBLASLt
+                    h = i8gemm.split_glu_h(x2, gp.q, gp.s, gp.inv_sw, gp.sw, gp.keep, gp.out_idx, gp.w_out)
+                    y = i8gemm.rot_linear(h, dp.q, dp.s, dp.inv_rot, dp.sw_rot, in_scale=1.0 / i8gemm.H_PRESCALE)
+                else:
+                    h8, sh = i8gemm.split_glu_q(x2, gp.q, gp.s, gp.inv_sw, gp.sw, gp.keep, gp.out_idx, gp.w_out)
+                    y = i8gemm.linear_q(h8, sh, dp.q, dp.s, dp.inv_sw, dp.sw)
                 return y.reshape(*x.shape[:-1], y.shape[-1])
             gu = gp(x)
             n = gu.shape[-1] // 2
@@ -845,6 +871,8 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
                             if mode == "i8" and outliers and fused in SPLIT_LINEARS:
                                 o = outliers[head + "." + fused]  # the table's indices, or act_outliers.py's per-channel absmax
                                 lin.set_split(o if isinstance(o, list) else o.topk(qopts.n_out).indices)
+                            if mode == "i8" and qopts.rotate and fused in ROT_LINEARS:
+                                lin.set_rot()
                             if mode in (
                                 "sim_w8a8o",
                                 "sim_w8a8ob",
@@ -932,7 +960,7 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
     if mode == "f16":
         torch.backends.cuda.matmul.allow_fp16_accumulation = True
     if mode == "i8":  # the int8 GEMM's tile configuration per shape (its rows do not depend on it: i8gemm)
-        lins = [m for m in model.modules() if isinstance(m, Int4Linear)]
+        lins = [m for m in model.modules() if isinstance(m, Int4Linear) and not m.rot]
         shapes = [(m.sw_ext.shape[0] if m.extra is not None else m.out_features, m.in_features) for m in lins]
         model._orientation = i8gemm.tune(shapes, cfg.token_budget, device)
     else:
