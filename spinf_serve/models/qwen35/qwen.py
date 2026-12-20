@@ -938,6 +938,8 @@ def build_model(cfg, model_dir: str, device, options: QwenOptions | None = None)
     model._quant = "int4-" + mode
     if any(getattr(m, "split", False) for m in model.modules()):
         model._quant += "-split"
+    if any(getattr(m, "rot", False) for m in model.modules()):
+        model._quant += "-rot"  # the fingerprint names the scheme: the rotated numerics differ from the block scheme's (§12)
     model._scale_table = None
     model._options = qopts  # what qwen_decode reads (decode_linear, decode_graphs)
     model._media = qwen_vision.QwenVision.load(hf, model_dir, device) if cfg.media else None  # the vision tower (0.92 GB)
