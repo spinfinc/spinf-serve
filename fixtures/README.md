@@ -15,8 +15,16 @@ The public fixture: 24 Wikinews articles (250-450 words each, 8,094 words in all
 |---|---|---|---|
 | `wikinews_20261024.json.gz` | `spinf/gemma-4-12b-fp8` | fp8s | RTX 4090 |
 | `wikinews_20261024.spinf-gemma-4-12b-fp8.json.gz` | the same run, as a reference file | | |
-| `wikinews_20261024.spinf-qwen3.8-27b-int4.json.gz` | `spinf/qwen3.8-27b-int4` | i8 (int4-i8-split) | RTX 4090 |
+| `wikinews_20261024.spinf-qwen3.8-27b-int4.json.gz` | `spinf/qwen3.8-27b-int4` | i8 (int4-i8-split) | RTX 4090, fresh compile (re-recorded 2026-12-20, see below) |
+| `wikinews_20261024.spinf-qwen3.8-27b-int4.rot.json.gz` | `spinf/qwen3.8-27b-int4` | i8 rotate (int4-i8-split-rot, `SPINF_STACK_OPTIONS=rotate=1`) | RTX 4090, fresh compile |
 | `wikinews_20261024.spinf-gemma-4-31b-fp8.json.gz` | `spinf/gemma-4-31b-fp8` | fp8s | L40S |
+
+**Record references from a fresh compile cache.** The Qwen i8 reference of 0.1.0-0.1.2 had been recorded in a development
+environment whose inductor / triton cache held an older compiled variant of the engine's glue kernels (docs/PRECISION.md §2: a
+persistent cache keeps a variant); every fresh process, the published images included, lands on the other variant, 0.088 mean
+|Δ log p| away (max 0.79, raw correlation 0.9993). The reference was re-recorded on 2026-12-20 from a fresh cache (two passes and
+three engine builds, 0.1.0 to 0.1.3, bit-identical); the Gemma references were unaffected (exact). Set `TORCHINDUCTOR_CACHE_DIR`
+and `TRITON_CACHE_DIR` to empty directories when recording or checking a reference.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0 spinf-serve parity --fixture fixtures/wikinews_20261024.json.gz \

@@ -156,7 +156,8 @@ timestamp, in place in the content. A video token costs about 1.1-1.2x a text to
   `spinf-serve parity --fixture fixtures/wikinews_20261024.json.gz --reference fixtures/<reference>` scores the public fixture
   (24 articles x 56 two-option cells, `fixtures/README.md`) alone and compares every cell with the recorded reference of that
   checkpoint and scheme. Expected on the same card architecture: `lp_exact_share` 1.0. A new scheme or checkpoint records its
-  reference with `--record`, two passes agreeing.
+  reference with `--record`, two passes agreeing, from a fresh inductor / triton cache (a persistent development cache can hold
+  an older compiled variant that no fresh process reproduces; `fixtures/README.md`).
 - **Pins.** The `engine` extra pins torch, triton, transformers, tokenizers, safetensors and fla exactly; the scores come from
   these kernels, so a pin changes only together with a parity run, and a change to the recorded references is a visible event
   (and a new fingerprint for every server that upgrades).
