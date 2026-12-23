@@ -1,6 +1,6 @@
 [project]
 name = "spinf-serve"
-version = "0.1.7"
+version = "0.1.8"
 description = "Bulk classification and decision inference on one GPU: the content is read once, every question about it is scored in the same pass"
 readme = "README.md"
 license = "Apache-2.0"
