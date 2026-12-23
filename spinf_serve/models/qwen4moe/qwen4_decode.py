@@ -19,14 +19,16 @@ attention's output through bf16 logits a 1/32 step apart, so an attention comput
 accumulation order) flips experts and the generated distribution drifts from the scoring pass's by tenths of a nat. The stream
 holds each group's prefix up to its last full 128-token block once, then per slot a region: the prefix's last partial block, the
 template and the generated tokens, at the same offsets within their blocks as in the scoring pass (the packer aligns jobs to
-blocks, so a job's rows sit at the same offsets whatever it is packed with). The step's queries are one 128-row block per slot
-(the new token at its block offset), the block mask lists the slot's prefix blocks and its region blocks up to the token, every
-block "partial" (the scoring pass's last block of a job holds pads, packer.block_tables makes every block of such a query block
-partial), all of them "full" but the last when the visible length is a multiple of the block (the pass's rule for a pad-free
-block). The kernel then visits the same key blocks in the same order with the same tile arithmetic as the scoring pass did for
-that token: the attention output is bit-identical, and so is everything after it (tests/test_qwen4_decode_gpu.py: the teacher-
-forced scoring pass reproduces a generation's log-probs exactly). The mask_mod reads per-chunk metadata from buffers kept on the
-model (kept across chunks: a new closure would recompile flex).
+blocks, so a job's rows sit at the same offsets whatever it is packed with). The step's queries: a group's slots share a 128-row
+query block whose mask lists the group's prefix blocks and the slots' region blocks up to their tokens, every block "partial"
+(the scoring pass's last block of a job holds pads, and packer.block_tables makes every key block of such a query block partial;
+the kernel visits partial blocks in stream order, a block that belongs to another slot is masked out whole and leaves the running
+softmax unchanged). A slot whose visible length is a multiple of the block gets a query block of its own for that step: the
+pass's block is then pad-free, its earlier blocks "full", and the kernel visits the partial block first, then the full ones. The
+kernel then visits the same key blocks in the same order with the same tile arithmetic as the scoring pass did for that token:
+the attention output is bit-identical, and so is everything after it (tests/test_qwen4_decode_gpu.py: the teacher-forced scoring
+pass reproduces a generation's log-probs exactly; a 64-row query block or bf16 matmuls do not). The mask_mod reads per-chunk
+metadata from buffers kept on the model (kept across chunks: a new closure would recompile flex).
 
 Not yet: the indexer's selection in decoding (a slot whose visible length would pass the dense limit is refused: Decoder.__init__),
 CUDA graphs around the step.
@@ -76,7 +78,7 @@ def _stream_bytes(model, N: int, n: int) -> int:
     """the attention stream's memory: K and V per attention layer over N positions, the query block per slot, the selection table"""
     att = _attn_layers(model)
     at = model.layers[att[0]].mixer
-    return len(att) * 2 * at.hkv * at.d * 2 * N + at.h * at.d * 2 * 128 * n + n * N
+    return len(att) * 2 * at.hkv * at.d * 2 * N + at.h * at.d * 2 * 128 * 2 * n + n * N
 
 
 def group_extra_bytes(model, g: decode.Group, S: int) -> int:
@@ -130,13 +132,15 @@ def mask_buffers(model, N: int, n: int, device):
         kq = torch.zeros(n_a, dtype=torch.int32, device=device)  # a slot's current token: its stream position
         dense = torch.ones(n_a, dtype=torch.bool, device=device)  # the slot's query attends every visible key
         table = torch.zeros((n_a, N_a), dtype=torch.bool, device=device)  # else the indexer's selection per slot
+        qslot = torch.zeros(128 * 2 * n_a, dtype=torch.int32, device=device)  # a query row's slot (unused rows: slot 0)
 
         def mod(b, h, q, k):
-            s = q // 128
+            s = qslot[q]
             return (((kgrp[k] == qgrp[s]) & (kgrp[k] >= 0)) | ((kslot[k] == s) & (k <= kq[s]))) & (dense[s] | table[s, k])
 
         buf = model._xmask = {
-            "N": N_a, "n": n_a, "kgrp": kgrp, "kslot": kslot, "qgrp": qgrp, "kq": kq, "dense": dense, "table": table, "mod": mod
+            "N": N_a, "n": n_a, "kgrp": kgrp, "kslot": kslot, "qgrp": qgrp, "kq": kq, "dense": dense, "table": table,
+            "qslot": qslot, "mod": mod,
         }  # fmt: skip
     return buf, buf["mod"]
 
@@ -472,7 +476,7 @@ class Decoder(decode.Decoder):
         self._slot_vis0 = P[slot_g] + slot_T  # host: visible tokens after the template (the block rule of _mask)
         self._roff, self._slot_off_h = roff, slot_tail + slot_T
         self._slot_pblocks = [(int(off[g] // BLOCK), int(nf[g])) for g in slot_g]  # a slot's prefix blocks: (first, count)
-        self.qblock = torch.arange(n, device=dev, dtype=torch.int64) * 128
+        self._slot_g = slot_g
         # the copies into the stream: (destination, source) rows of one concatenation of the captured K (and V) rows per layer
         dst, src = [], []
         pre_off, tm_off = {}, {}
@@ -513,7 +517,9 @@ class Decoder(decode.Decoder):
                 kv[gi][0][li] = None
                 for d in kv[gi][1]:
                     d.pop(li, None)
-        self.qs = torch.zeros((1, at.h, 128 * n, at.d), dtype=dt, device=dev)  # the step's queries: one block per slot
+        # the step's queries: a block per group's slots (Q of them, several blocks past 128) plus one per slot alone this step
+        self.nbq = G * -(-Q // 128) + n
+        self.qs = torch.zeros((1, at.h, 128 * self.nbq, at.d), dtype=dt, device=dev)
         # the mask metadata (buffers on the model, one mask_mod closure per allocation)
         buf, self.mod = mask_buffers(m, N, n, dev)
         buf["kgrp"][:N].fill_(-1)
@@ -526,17 +532,20 @@ class Decoder(decode.Decoder):
         buf["dense"][:n] = True
         self.kq = buf["kq"][:n]
         self.kq.copy_(self.kq_base.to(torch.int32))
+        self._qslot = buf["qslot"]
         self._masks: dict = {}
-        self.qrow = self.qblock + self.slot_off % 128  # the query rows at step 0 (refreshed by _step_positions)
+        self._mask_key = None
+        self.qrow = None  # the slots' query rows this step (set by _mask)
 
     def _step_positions(self) -> None:
-        """the step's token positions in the stream (kq) and query rows (qrow) from the step counter"""
+        """the step's token positions in the stream (kq) from the step counter"""
         self.kq.copy_((self.kq_base + self.step_t).to(self.kq.dtype))
-        self.qrow = self.qblock + (self.slot_off + self.step_t) % 128
 
     def _mask(self):
-        """the block mask of this step: per slot its prefix blocks and its region blocks up to the token; partial / full as the
-        packer classifies them for the scoring pass's query block (module docstring). Cached per (block, full) pattern"""
+        """the block mask of this step and the slots' query rows (module docstring): a group's slots in shared query blocks
+        listing its prefix blocks and their region blocks up to their tokens, all partial; a slot at a block multiple in a block
+        of its own, the last region block partial and the rest full. Cached per pattern; the row -> slot table (qslot) is
+        rewritten when the pattern changes"""
         import torch
         from torch.nn.attention.flex_attention import BlockMask
 
@@ -545,35 +554,53 @@ class Decoder(decode.Decoder):
         step = self.step
         vis = self._slot_vis0 + step + 1
         last = (self._roff + self._slot_off_h + step) // BLOCK
-        full = vis % BLOCK == 0
-        key = (tuple(last.tolist()), tuple(full.tolist()))
-        bm = self._masks.get(key)
-        if bm is not None:
-            return bm
-        n = self.n
-        nbk = self.N // BLOCK
-        pn = np.zeros(n, np.int32)
-        pi = np.zeros((n, nbk), np.int32)
-        fn = np.zeros(n, np.int32)
-        fi = np.zeros((n, nbk), np.int32)
-        for s in range(n):
-            p0, pc = self._slot_pblocks[s]
-            r0 = int(self._roff[s] // BLOCK)
-            blocks = list(range(p0, p0 + pc)) + list(range(r0, int(last[s]) + 1))
-            if full[s]:
-                F, Pt = blocks[:-1], blocks[-1:]
-            else:
-                F, Pt = [], blocks
-            pn[s], fn[s] = len(Pt), len(F)
-            pi[s, : len(Pt)] = Pt
-            fi[s, : len(F)] = F
-        dev = self.sc.device
-        t = [torch.from_numpy(a).to(dev)[None, None] for a in (pn, pi, fn, fi)]
-        bm = BlockMask.from_kv_blocks(
-            t[0], t[1], t[2], t[3], BLOCK_SIZE=BLOCK, mask_mod=self.mod, seq_lengths=(128 * n, self.N), compute_q_blocks=False
-        )
-        self._masks[key] = bm
-        return bm
+        alone = vis % BLOCK == 0
+        key = (tuple(last.tolist()), tuple(alone.tolist()))
+        hit = self._masks.get(key)
+        if hit is None:
+            n, G, Q = self.n, len(self.groups), self.Q
+            nbk = self.N // BLOCK
+            blocks: list[tuple[list[int], list[int], list[int]]] = []  # per query block: (slots, partial kv blocks, full kv blocks)
+            for gi in range(G):
+                shared = [s for s in range(gi * Q, (gi + 1) * Q) if not alone[s]]
+                p0, pc = self._slot_pblocks[gi * Q]
+                for a in range(0, len(shared), 128):
+                    ss = shared[a : a + 128]
+                    kv = set(range(p0, p0 + pc))
+                    for s in ss:
+                        kv.update(range(int(self._roff[s] // BLOCK), int(last[s]) + 1))
+                    blocks.append((ss, sorted(kv), []))
+            for s in np.flatnonzero(alone):
+                s = int(s)
+                p0, pc = self._slot_pblocks[s]
+                own = list(range(int(self._roff[s] // BLOCK), int(last[s]) + 1))
+                blocks.append(([s], own[-1:], list(range(p0, p0 + pc)) + own[:-1]))
+            nbq = len(blocks)
+            assert nbq <= self.nbq
+            pn = np.zeros(nbq, np.int32)
+            pi = np.zeros((nbq, nbk), np.int32)
+            fn = np.zeros(nbq, np.int32)
+            fi = np.zeros((nbq, nbk), np.int32)
+            qslot = np.zeros(128 * nbq, np.int32)
+            qrow = np.zeros(n, np.int64)
+            for b, (ss, Pt, F) in enumerate(blocks):
+                pn[b], fn[b] = len(Pt), len(F)
+                pi[b, : len(Pt)] = Pt
+                fi[b, : len(F)] = F
+                for r, s in enumerate(ss):
+                    qslot[b * 128 + r] = s
+                    qrow[s] = b * 128 + r
+            dev = self.sc.device
+            t = [torch.from_numpy(a).to(dev)[None, None] for a in (pn, pi, fn, fi)]
+            bm = BlockMask.from_kv_blocks(
+                t[0], t[1], t[2], t[3], BLOCK_SIZE=BLOCK, mask_mod=self.mod, seq_lengths=(128 * nbq, self.N), compute_q_blocks=False
+            )
+            hit = self._masks[key] = (bm, torch.from_numpy(qslot).to(dev), torch.from_numpy(qrow).to(dev))
+        if key != self._mask_key:
+            self._qslot[: hit[1].shape[0]].copy_(hit[1])
+            self._mask_key = key
+        self.qrow = hit[2]
+        return hit[0]
 
     def _attn(self, at, li, h, cos, sin):
         """one indexed-attention layer on h [n, hidden] -> [n, hidden]: the new token's K/V into the stream, its query into the
@@ -587,6 +614,9 @@ class Decoder(decode.Decoder):
         ks, vs = self.ks[li], self.vs[li]
         ks.index_copy_(2, self.kq.long(), k.to(ks.dtype))
         vs.index_copy_(2, self.kq.long(), v.to(vs.dtype))
-        self.qs.index_copy_(2, self.qrow, q.to(self.qs.dtype))
-        out = self.m.flex(self.qs, ks, vs, block_mask=self._mask(), scale=at.scale, enable_gqa=True, kernel_options=FLEX_TILE)
+        bm = self._mask()
+        nq = bm.seq_lengths[0]
+        qs = self.qs[:, :, :nq]
+        qs.index_copy_(2, self.qrow, q.to(qs.dtype))
+        out = self.m.flex(qs, ks, vs, block_mask=bm, scale=at.scale, enable_gqa=True, kernel_options=FLEX_TILE)
         return at.o_proj(f.attn_post(out.index_select(2, self.qrow), gate))

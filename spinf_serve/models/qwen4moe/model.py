@@ -898,9 +898,12 @@ def build_model(cfg, model_dir: str, device, options):
     model._media = None
     model._options = options
     model._min_stream = 0  # fixed-row GEMMs: no floor needed for invariance
-    # extraction (qwen4_decode): the captures a stream may hold next to the forward's peak, the groups held for one decode, and a
-    # decoder chunk's working set. ~20 GB of weights on a 24 GB card leave little next to the forward's peak at budget 8192
-    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 0.5, 1.0
+    # extraction (qwen4_decode): the captures a stream may hold next to the forward's peak (~20 GB of weights on a 24 GB card leave
+    # little next to the forward's peak at budget 8192), the groups held for one decode and a decoder chunk's working set (both
+    # estimated as the decoder will allocate them: mostly the recurrent row caches, which exist only while the chunk decodes,
+    # after the forward's activations are freed; the held captures themselves are small). A step costs the same for 1 or 10
+    # groups (launch-bound), so a chunk holds as many as the card allows
+    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 2.0, 2.5
     model._load_s = time.perf_counter() - t0
     model._device_bytes = sum(t.numel() * t.element_size() for t in list(model.parameters()) + list(model.buffers()) if t.is_cuda)
     model._device_bytes += model._lm_weight.numel() * 2
