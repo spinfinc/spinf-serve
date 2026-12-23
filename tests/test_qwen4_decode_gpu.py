@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 
 HEAD = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n"
 TAIL = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
-TOL = 0.08  # log-prob difference tolerated between the decode step and the scoring pass (bf16 roundings along different paths)
+TOL = 1e-4  # the decoder's step is bit-identical to the scoring pass on the same tokens (qwen4_decode docstring)
 
 
 @pytest.fixture(scope="module")

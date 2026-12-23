@@ -10,10 +10,23 @@ a generated token needs its predecessors).
 A step runs the layers on one token per slot through the fast path's kernels at M = slots rows (the int8 block GEMMs, the W4A8
 expert kernels, the hyper-connection kernels: row-wise, any row count). A recurrent layer re-runs the recurrence from S_P over the
 slot's rows (its template's, then the tokens it generated: gdn.recurrent indexing the row caches, as qwen_decode), the 4-tap conv
-reading a per-slot ring of the 3 previous pre-conv rows. An attention layer attends over (prefix | own template | own generated)
-through decode._x_attention, the new K/V written into the decoder's buffers. The PLE layer gathers the new token's n-gram rows on
-the host (the table lives there) and runs its dilated conv over a per-slot ring of the previous conv inputs. The residual is the
-hc_count streams [slots, S H]; the final mixer gives the lm head its rows.
+reading a per-slot ring of the 3 previous pre-conv rows. The PLE layer gathers the new token's n-gram rows on the host (the table
+lives there) and runs its dilated conv over a per-slot ring of the previous conv inputs. The residual is the hc_count streams
+[slots, S H]; the final mixer gives the lm head its rows.
+
+An attention layer runs the scoring pass's flex kernel over a K/V stream laid out like the packer's: the MoE routers read the
+attention's output through bf16 logits a 1/32 step apart, so an attention computed any other way (bf16 matmuls, a different
+accumulation order) flips experts and the generated distribution drifts from the scoring pass's by tenths of a nat. The stream
+holds each group's prefix up to its last full 128-token block once, then per slot a region: the prefix's last partial block, the
+template and the generated tokens, at the same offsets within their blocks as in the scoring pass (the packer aligns jobs to
+blocks, so a job's rows sit at the same offsets whatever it is packed with). The step's queries are one 128-row block per slot
+(the new token at its block offset), the block mask lists the slot's prefix blocks and its region blocks up to the token, every
+block "partial" (the scoring pass's last block of a job holds pads, packer.block_tables makes every block of such a query block
+partial), all of them "full" but the last when the visible length is a multiple of the block (the pass's rule for a pad-free
+block). The kernel then visits the same key blocks in the same order with the same tile arithmetic as the scoring pass did for
+that token: the attention output is bit-identical, and so is everything after it (tests/test_qwen4_decode_gpu.py: the teacher-
+forced scoring pass reproduces a generation's log-probs exactly). The mask_mod reads per-chunk metadata from buffers kept on the
+model (kept across chunks: a new closure would recompile flex).
 
 Not yet: the indexer's selection in decoding (a slot whose visible length would pass the dense limit is refused: Decoder.__init__),
 CUDA graphs around the step.
@@ -37,6 +50,35 @@ def _sizes(model):
     return gdn, model.layers[gdn[0]].mixer, depth, tc.hc_count * tc.hidden_size
 
 
+def _attn_layers(model) -> list[int]:
+    return [i for i, la in enumerate(model.layers) if la.kind != "linear_attention"]
+
+
+def _stream(model, groups: list[decode.Group], S: int):
+    """the attention stream of a chunk -> (N, n slots, region length, prefix block offsets per group [G], region offsets per slot
+    [n]): each group's full prefix blocks first, then one region per slot (BLOCK-aligned, the same length for every slot)"""
+    from spinf_serve.packer import BLOCK
+
+    G = len(groups)
+    J = max(len(g.prompts) for g in groups)
+    n = G * J * ex.BEAM
+    nf = [g.P // BLOCK for g in groups]
+    tail_max = max(g.P - f * BLOCK for g, f in zip(groups, nf, strict=True))
+    T_max = max((T for g in groups for _, _, T, _ in g.prompts), default=0)
+    rlen = -(-(tail_max + T_max + S) // BLOCK) * BLOCK
+    off = np.concatenate([[0], np.cumsum([f * BLOCK for f in nf])])
+    base = int(off[-1])
+    roff = base + np.arange(n) * rlen
+    return base + n * rlen, n, rlen, off[:-1].astype(np.int64), roff.astype(np.int64)
+
+
+def _stream_bytes(model, N: int, n: int) -> int:
+    """the attention stream's memory: K and V per attention layer over N positions, the query block per slot, the selection table"""
+    att = _attn_layers(model)
+    at = model.layers[att[0]].mixer
+    return len(att) * 2 * at.hkv * at.d * 2 * N + at.h * at.d * 2 * 128 * n + n * N
+
+
 def group_extra_bytes(model, g: decode.Group, S: int) -> int:
     """a group's decoder memory beyond its K/V: the prefix states, the recurrent row caches (template rows + S generated rows per
     slot), the conv rings and the PLE rings"""
@@ -49,7 +91,8 @@ def group_extra_bytes(model, g: decode.Group, S: int) -> int:
     rows = sum(T for _, _, T, _ in g.prompts) + slots * S
     ring = slots * n_g * 4 * la.conv_dim * 2
     ple = slots * (depth + 1) * SH * 2
-    return states + rows * per_row + ring + ple
+    N, n, _, _, _ = _stream(model, [g], S)
+    return states + rows * per_row + ring + ple + _stream_bytes(model, N, n)
 
 
 def chunk_extra_bytes(model, groups: list[decode.Group]) -> int:
@@ -66,7 +109,36 @@ def chunk_extra_bytes(model, groups: list[decode.Group]) -> int:
     per_row = n_g * ((2 * la.hk * la.dk + la.hv * la.dv) * 2 + la.hv * 6) + la.hv * la.dv * 2  # cq ck cv cg cb, o_buf
     ring = n_g * n_slots * 4 * la.conv_dim * 2  # ring (3 rows) + pre_new
     ple = n_slots * (depth + 1) * SH * 2
-    return states + R * per_row + ring + ple
+    N, n, _, _, _ = _stream(model, groups, S)
+    return states + R * per_row + ring + ple + _stream_bytes(model, N, n)
+
+
+def mask_buffers(model, N: int, n: int, device):
+    """the mask_mod's metadata buffers on the model, grown to hold N stream positions and n slots, and the mask_mod closure over
+    them (one closure per allocation: flex compiles per closure) -> (buffers dict, mod)"""
+    import torch
+
+    buf = getattr(model, "_xmask", None)
+    if buf is None or buf["N"] < N or buf["n"] < n:
+        N_a = max(N, buf["N"] if buf else 0)
+        n_a = max(n, buf["n"] if buf else 0)
+        N_a = -(-N_a // 8192) * 8192
+        n_a = -(-n_a // 64) * 64
+        kgrp = torch.full((N_a,), -1, dtype=torch.int32, device=device)  # a prefix position's group, else -1
+        kslot = torch.full((N_a,), -1, dtype=torch.int32, device=device)  # a region position's slot, else -1
+        qgrp = torch.full((n_a,), -1, dtype=torch.int32, device=device)  # a slot's group
+        kq = torch.zeros(n_a, dtype=torch.int32, device=device)  # a slot's current token: its stream position
+        dense = torch.ones(n_a, dtype=torch.bool, device=device)  # the slot's query attends every visible key
+        table = torch.zeros((n_a, N_a), dtype=torch.bool, device=device)  # else the indexer's selection per slot
+
+        def mod(b, h, q, k):
+            s = q // 128
+            return (((kgrp[k] == qgrp[s]) & (kgrp[k] >= 0)) | ((kslot[k] == s) & (k <= kq[s]))) & (dense[s] | table[s, k])
+
+        buf = model._xmask = {
+            "N": N_a, "n": n_a, "kgrp": kgrp, "kslot": kslot, "qgrp": qgrp, "kq": kq, "dense": dense, "table": table, "mod": mod
+        }  # fmt: skip
+    return buf, buf["mod"]
 
 
 class Decoder(decode.Decoder):
@@ -76,6 +148,12 @@ class Decoder(decode.Decoder):
     def __init__(self, scorer, groups: list[decode.Group]):
         import torch
 
+        # the captured K/V go into this decoder's stream, not decode.Decoder's padded buffers: taken off the groups first
+        kv = [(dict(g.prefix_kv), [dict(p[1]) for p in g.prompts]) for g in groups]
+        for g in groups:
+            g.prefix_kv = {}
+            for p in g.prompts:
+                p[1].clear()
         super().__init__(scorer, groups)
         m, dev = scorer.model, scorer.device
         if m.f is None:
@@ -183,6 +261,8 @@ class Decoder(decode.Decoder):
         ar = torch.arange(n, device=dev)
         taps_new = torch.stack([3 * ar, 3 * ar + 1, 3 * ar + 2, 3 * n + ar], 1)
         self.conv_idx = torch.cat([torch.full((3 * n, 4), 4 * n, dtype=torch.int64, device=dev), taps_new]).contiguous()
+        self._init_attention(groups, kv)
+        del kv
         for g in groups:  # copied: free the captures
             g.extra = None
 
@@ -204,6 +284,10 @@ class Decoder(decode.Decoder):
     def _reorder(self, pidx) -> None:
         super()._reorder(pidx)
         n, S = self.n, self.S
+        for li in self.att:  # the slots' regions (prefix tail, template, generated so far) follow their beams
+            for t in (self.ks[li], self.vs[li]):
+                view = t[:, :, self.N - n * self.rlen :].reshape(t.shape[0], t.shape[1], n, self.rlen, t.shape[3])
+                view.copy_(view[:, :, pidx])
         for t in (self.cq, self.ck, self.cv, self.cg, self.cb):
             gen = t[:, self.gen0 :].reshape(t.shape[0], n, S, -1)
             for x in range(gen.shape[0]):  # layer by layer: the gather's temporary is one layer's rows
@@ -263,6 +347,7 @@ class Decoder(decode.Decoder):
         cos, sin = e.cos().to(x.dtype), e.sin().to(x.dtype)
         idx, cu = self._rows()
         rows_new = self.gen_rows + self.step_t
+        self._step_positions()
         norm, inject_norm, inject_norm_moe = (
             (hk.norm8, hk.inject_norm8, hk.inject_norm_moe8) if m.hc_int8 else (hk.norm, hk.inject_norm, hk.inject_norm_moe)
         )
@@ -362,19 +447,146 @@ class Decoder(decode.Decoder):
         x8, sx = gdn_kernels.post_q(o.contiguous(), z, la.norm_w, la.eps)
         return i8gemm.gemm_blk(x8, sx, la.out_proj.q, la.out_proj.s)
 
-    def _attn(self, at, li, h, cos, sin):
-        """one indexed-attention layer on h [n, hidden] -> [n, hidden]: the new token's K/V into the decoder's buffers, attention
-        over (prefix | own template | own generated) (decode._x_attention), the output gate, the o_proj"""
-        G, Q = len(self.groups), self.Q
+    def _init_attention(self, groups, kv) -> None:
+        """the K/V stream of the attention layers (module docstring): per group its full prefix blocks, per slot a region with the
+        prefix tail, the template and room for S generated tokens; the mask metadata; the query blocks"""
+        import torch
+
+        from spinf_serve.packer import BLOCK
+
+        m, dev = self.m, self.sc.device
+        G, Q, S, n = len(groups), self.Q, self.S, self.n
+        self.att = _attn_layers(m)
+        at = m.layers[self.att[0]].mixer
+        N, _, rlen, off, roff = _stream(m, groups, S)
+        self.N, self.rlen = N, rlen
+        P = np.array([g.P for g in groups], np.int64)
+        nf = P // BLOCK
+        tail = P - nf * BLOCK
+        slot_g = np.arange(n) // Q
+        slot_T = self.slot_T.cpu().numpy()
+        slot_tail = tail[slot_g]
+        # the region position of a slot's first generated token, its stream position, and the number of visible tokens before it
+        self.slot_off = torch.from_numpy(slot_tail + slot_T).to(dev)
+        self.kq_base = torch.from_numpy(roff + slot_tail + slot_T).to(dev)
+        self._slot_vis0 = P[slot_g] + slot_T  # host: visible tokens after the template (the block rule of _mask)
+        self._roff, self._slot_off_h = roff, slot_tail + slot_T
+        self._slot_pblocks = [(int(off[g] // BLOCK), int(nf[g])) for g in slot_g]  # a slot's prefix blocks: (first, count)
+        self.qblock = torch.arange(n, device=dev, dtype=torch.int64) * 128
+        # the copies into the stream: (destination, source) rows of one concatenation of the captured K (and V) rows per layer
+        dst, src = [], []
+        pre_off, tm_off = {}, {}
+        o = 0
+        for gi, g in enumerate(groups):
+            pre_off[gi] = o
+            o += g.P
+        for gi, g in enumerate(groups):
+            for j, (_, _, T, _) in enumerate(g.prompts):
+                tm_off[(gi, j)] = o
+                o += T
+        for gi, g in enumerate(groups):
+            k = int(nf[gi]) * BLOCK
+            dst.append(off[gi] + np.arange(k))
+            src.append(pre_off[gi] + np.arange(k))
+            for j, (_, _, T, _) in enumerate(g.prompts):
+                for b in range(ex.BEAM):
+                    s = gi * Q + j * ex.BEAM + b
+                    dst.append(roff[s] + np.arange(int(tail[gi])))
+                    src.append(pre_off[gi] + k + np.arange(int(tail[gi])))
+                    if T:
+                        dst.append(roff[s] + int(tail[gi]) + np.arange(T))
+                        src.append(tm_off[(gi, j)] + np.arange(T))
+        dst_t = torch.from_numpy(np.concatenate(dst)).to(dev)
+        src_t = torch.from_numpy(np.concatenate(src)).to(dev)
+        self.ks, self.vs = {}, {}
+        dt = torch.bfloat16
+        for li in self.att:
+            for which, store in ((0, self.ks), (1, self.vs)):
+                parts = [kv[gi][0][li][which] for gi in range(G)]
+                parts += [kv[gi][1][j][li][which] for gi, g in enumerate(groups) for j, (_, _, T, _) in enumerate(g.prompts) if T]
+                cat = torch.cat(parts, 2)  # [1, hkv, rows, d]
+                buf = torch.zeros((1, at.hkv, N, at.d), dtype=dt, device=dev)
+                buf.index_copy_(2, dst_t, cat.index_select(2, src_t).to(dt))
+                store[li] = buf
+                del cat, parts
+            for gi in range(G):
+                kv[gi][0][li] = None
+                for d in kv[gi][1]:
+                    d.pop(li, None)
+        self.qs = torch.zeros((1, at.h, 128 * n, at.d), dtype=dt, device=dev)  # the step's queries: one block per slot
+        # the mask metadata (buffers on the model, one mask_mod closure per allocation)
+        buf, self.mod = mask_buffers(m, N, n, dev)
+        buf["kgrp"][:N].fill_(-1)
+        buf["kslot"][:N].fill_(-1)
+        for gi in range(G):
+            buf["kgrp"][int(off[gi]) : int(off[gi]) + int(nf[gi]) * BLOCK] = gi
+        for s in range(n):
+            buf["kslot"][int(roff[s]) : int(roff[s]) + rlen] = s
+        buf["qgrp"][:n] = torch.from_numpy(slot_g.astype(np.int32)).to(dev)
+        buf["dense"][:n] = True
+        self.kq = buf["kq"][:n]
+        self.kq.copy_(self.kq_base.to(torch.int32))
+        self._masks: dict = {}
+        self.qrow = self.qblock + self.slot_off % 128  # the query rows at step 0 (refreshed by _step_positions)
+
+    def _step_positions(self) -> None:
+        """the step's token positions in the stream (kq) and query rows (qrow) from the step counter"""
+        self.kq.copy_((self.kq_base + self.step_t).to(self.kq.dtype))
+        self.qrow = self.qblock + (self.slot_off + self.step_t) % 128
+
+    def _mask(self):
+        """the block mask of this step: per slot its prefix blocks and its region blocks up to the token; partial / full as the
+        packer classifies them for the scoring pass's query block (module docstring). Cached per (block, full) pattern"""
+        import torch
+        from torch.nn.attention.flex_attention import BlockMask
+
+        from spinf_serve.packer import BLOCK
+
+        step = self.step
+        vis = self._slot_vis0 + step + 1
+        last = (self._roff + self._slot_off_h + step) // BLOCK
+        full = vis % BLOCK == 0
+        key = (tuple(last.tolist()), tuple(full.tolist()))
+        bm = self._masks.get(key)
+        if bm is not None:
+            return bm
         n = self.n
+        nbk = self.N // BLOCK
+        pn = np.zeros(n, np.int32)
+        pi = np.zeros((n, nbk), np.int32)
+        fn = np.zeros(n, np.int32)
+        fi = np.zeros((n, nbk), np.int32)
+        for s in range(n):
+            p0, pc = self._slot_pblocks[s]
+            r0 = int(self._roff[s] // BLOCK)
+            blocks = list(range(p0, p0 + pc)) + list(range(r0, int(last[s]) + 1))
+            if full[s]:
+                F, Pt = blocks[:-1], blocks[-1:]
+            else:
+                F, Pt = [], blocks
+            pn[s], fn[s] = len(Pt), len(F)
+            pi[s, : len(Pt)] = Pt
+            fi[s, : len(F)] = F
+        dev = self.sc.device
+        t = [torch.from_numpy(a).to(dev)[None, None] for a in (pn, pi, fn, fi)]
+        bm = BlockMask.from_kv_blocks(
+            t[0], t[1], t[2], t[3], BLOCK_SIZE=BLOCK, mask_mod=self.mod, seq_lengths=(128 * n, self.N), compute_q_blocks=False
+        )
+        self._masks[key] = bm
+        return bm
+
+    def _attn(self, at, li, h, cos, sin):
+        """one indexed-attention layer on h [n, hidden] -> [n, hidden]: the new token's K/V into the stream, its query into the
+        slot's block, the scoring pass's flex kernel over the step's block mask, the output gate, the o_proj"""
+        from spinf_serve.models.qwen4moe.model import FLEX_TILE
+
         f = self.m.f
         y = at.qkv_proj(h)
         # q [1, h, n, d], k / v [1, hkv, n, d] (normed, rotated), gate [n, h d]
         q, k, v, gate = f.attn_pre(y, cos, sin, at.q_norm_w, at.k_norm_w, at.h, at.hkv, at.d, at.eps)
-        kk = k[0].reshape(at.hkv, G, Q, at.d).permute(1, 0, 2, 3).unsqueeze(3)
-        vv = v[0].reshape(at.hkv, G, Q, at.d).permute(1, 0, 2, 3).unsqueeze(3)
-        self.gk[li].index_copy_(3, self.step_t, kk.to(self.gk[li].dtype))
-        self.gv[li].index_copy_(3, self.step_t, vv.to(self.gv[li].dtype))
-        query = q[0].reshape(at.h, G, Q, at.d).permute(1, 0, 2, 3)  # [G, H, Q, d]
-        o, _ = decode._x_attention(None, query, ("x", li), None, None, scaling=at.scale)  # [G, Q, H, d]
-        return at.o_proj(f.attn_post(o.reshape(n, at.h, at.d).transpose(0, 1)[None], gate))
+        ks, vs = self.ks[li], self.vs[li]
+        ks.index_copy_(2, self.kq.long(), k.to(ks.dtype))
+        vs.index_copy_(2, self.kq.long(), v.to(vs.dtype))
+        self.qs.index_copy_(2, self.qrow, q.to(self.qs.dtype))
+        out = self.m.flex(self.qs, ks, vs, block_mask=self._mask(), scale=at.scale, enable_gqa=True, kernel_options=FLEX_TILE)
+        return at.o_proj(f.attn_post(out.index_select(2, self.qrow), gate))
