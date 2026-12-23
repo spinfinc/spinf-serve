@@ -112,8 +112,9 @@ def test_greedy_generation_matches_teacher_forced_scoring(scorer, P):
 
 def test_packing_does_not_change_a_generation(scorer):
     """three jobs decoded together (one group each, one chunk) generate what each generates alone: the step's kernels are
-    row-wise, the attention's matmuls round within TOL. The search slots run too (a four-layer model finds no answers above the
-    floor, the search itself must just run)"""
+    row-wise, the attention through the pass's kernel over the shared stream. The prompts' max_tokens differ (each slot's
+    generated rows are its own prompt's). The search slots run too (a four-layer model finds no answers above the floor, the
+    search itself must just run)"""
     from spinf_serve.extract import ExtractJob, ExtractPrompt
 
     prefix_a = ids_of(scorer, HEAD + "The capital of France is Paris. The capital of Italy is Rome." + TAIL)
@@ -122,9 +123,9 @@ def test_packing_does_not_change_a_generation(scorer):
     tb = scorer.tok("Profit rose to", add_special_tokens=False)["input_ids"]
     ja = ExtractJob(prefix=prefix_a, media=[], prompts=[gen_prompt("ga", ta, 4)])
     jb = ExtractJob(
-        prefix=prefix_b, media=[], prompts=[gen_prompt("gb", tb, 4), ExtractPrompt(key="n", ids=tb, kind="number", stop="", max_tokens=4)]
+        prefix=prefix_b, media=[], prompts=[gen_prompt("gb", tb, 6), ExtractPrompt(key="n", ids=tb, kind="number", stop="", max_tokens=3)]
     )
-    jc = ExtractJob(prefix=prefix_a, media=[], prompts=[ExtractPrompt(key="t", ids=ta, kind="text", stop='"', max_tokens=4)])
+    jc = ExtractJob(prefix=prefix_a, media=[], prompts=[ExtractPrompt(key="t", ids=ta, kind="text", stop='"', max_tokens=5)])
     alone = {}
     traces = {}
     for j in (ja, jb, jc):

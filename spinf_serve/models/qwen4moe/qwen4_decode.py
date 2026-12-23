@@ -50,6 +50,11 @@ import numpy as np
 from spinf_serve import decode
 from spinf_serve import extract as ex
 
+# the slots a shared query block holds: one block per group (Q <= 128 slots). Fewer slots per block was measured slower (8 per
+# block: +16 % on the kernel at 60 slots, 1,500-token prefixes): the time goes to the visited key blocks' mask evaluation, and
+# every block revisits the group's prefix blocks
+QSLOTS = 128
+
 
 def _gdn_layers(model) -> list[int]:
     return [i for i, la in enumerate(model.layers) if la.kind == "linear_attention"]
@@ -112,7 +117,7 @@ def group_extra_bytes(model, g: decode.Group, S: int) -> int:
     per_row = n_g * ((2 * la.hk * la.dk + la.hv * la.dv) * 2 + la.hv * 6)
     J = len(g.prompts)
     slots = J * ex.BEAM
-    rows = sum(T for _, _, T, _ in g.prompts) + slots * S
+    rows = sum(T + ex.BEAM * (p.max_tokens + 1) for p, _, T, _ in g.prompts)
     ring = slots * n_g * 4 * la.conv_dim * 2
     ple = slots * (depth + 1) * SH * 2
     N, n, _, _, _ = _stream(model, [g], S)
@@ -121,14 +126,19 @@ def group_extra_bytes(model, g: decode.Group, S: int) -> int:
 
 def chunk_extra_bytes(model, groups: list[decode.Group]) -> int:
     """a chunk's decoder memory beyond its K/V, as Decoder.__init__ allocates it for groups decoded together (decode.chunk_bytes
-    takes the result): the states per group, the row caches over the padded rows R, the rings per slot"""
+    takes the result): the states per group, the row caches over the rows R (each slot its prompt's max_tokens + 1 generated
+    rows), the rings per slot"""
     gdn, la, depth, SH = _sizes(model)
     n_g = len(gdn)
     G = len(groups)
     J = max(len(g.prompts) for g in groups)
     S = max(p.max_tokens for g in groups for p, *_ in g.prompts) + 1
     n_slots = G * J * ex.BEAM
-    R = sum(T for g in groups for _, _, T, _ in g.prompts) + n_slots * S
+    R = (
+        sum(T + ex.BEAM * (p.max_tokens + 1) for g in groups for p, _, T, _ in g.prompts)
+        + n_slots
+        - ex.BEAM * sum(len(g.prompts) for g in groups)
+    )
     states = n_g * G * la.hv * la.dk * la.dv * 4
     per_row = n_g * ((2 * la.hk * la.dk + la.hv * la.dv) * 2 + la.hv * 6) + la.hv * la.dv * 2  # cq ck cv cg cb, o_buf
     ring = n_g * n_slots * 4 * la.conv_dim * 2  # ring (3 rows) + pre_new
@@ -201,15 +211,19 @@ class Decoder(decode.Decoder):
             for gi, g in enumerate(groups):
                 self.h0[x, gi].copy_(g.extra["state"].pop(li))
         self.h0_idx = torch.arange(n, device=dev) // Q
-        # row caches per recurrent layer: the templates' rows (per prompt), then S generated rows per slot
+        # row caches per recurrent layer: the templates' rows (per prompt), then per slot its prompt's max_tokens + 1 generated
+        # rows (one row for a slot past a group's prompts): a chunk's number slots next to a generated one do not pay its length
         t0: dict[tuple[int, int], int] = {}
         r = 0
+        slot_S = np.ones(n, np.int64)
         for gi, g in enumerate(groups):
-            for j, (_, _, T, _) in enumerate(g.prompts):
+            for j, (p, _, T, _) in enumerate(g.prompts):
                 t0[(gi, j)] = r
                 r += T
+                slot_S[gi * Q + j * ex.BEAM : gi * Q + (j + 1) * ex.BEAM] = p.max_tokens + 1
         self.gen0 = r
-        R = r + n * S
+        gen_off = np.concatenate([[0], np.cumsum(slot_S)[:-1]])
+        R = r + int(slot_S.sum())
         dt = torch.bfloat16
         self.cq = torch.zeros((n_g, R, hk * dk), dtype=dt, device=dev)
         self.ck = torch.zeros((n_g, R, hk * dk), dtype=dt, device=dev)
@@ -241,8 +255,13 @@ class Decoder(decode.Decoder):
                 p += 1
         self.slot_T = torch.from_numpy(slot_T).to(dev)
         self.slot_t0 = torch.from_numpy(slot_t0).to(dev)
-        self.gen_rows = self.gen0 + torch.arange(n, device=dev) * S
-        self.flat = torch.arange(int(slot_T.sum()) + n * S, device=dev)  # the recurrence's rows at most
+        self.slot_S = torch.from_numpy(slot_S).to(dev)
+        self.gen_rows = self.gen0 + torch.from_numpy(gen_off).to(dev)  # each slot's first generated row
+        self.flat = torch.arange(int(slot_T.sum()) + int(slot_S.sum()), device=dev)  # the recurrence's rows at most
+        # the generated rows' slot and offset in it (the reorder gathers a child's rows from its parent's, the same length within
+        # a prompt)
+        self.gen_slot = torch.repeat_interleave(torch.arange(n, device=dev), self.slot_S)
+        self.gen_within = torch.arange(int(slot_S.sum()), device=dev) - torch.from_numpy(gen_off).to(dev)[self.gen_slot]
         self.R = R
         pos = torch.from_numpy(prompt_of_slot).to(dev)
         tmpls = [tm for g in groups for tm in g.extra["tmpl"]]
@@ -291,28 +310,36 @@ class Decoder(decode.Decoder):
         import torch
         import torch.nn.functional as F
 
-        n, S = self.n, self.S
-        L = self.slot_T + self.step_t + 1
+        n = self.n
+        L = self.slot_T + self._gen_step() + 1
         cu = F.pad(torch.cumsum(L, 0), (1, 0))
         slot = (torch.searchsorted(cu, self.flat, right=True) - 1).clamp(max=n - 1)
         within = self.flat - cu[slot]
         T = self.slot_T[slot]
-        row = torch.where(within < T, self.slot_t0[slot] + within, self.gen0 + slot * S + within - T)
+        row = torch.where(within < T, self.slot_t0[slot] + within, self.gen_rows[slot] + within - T)
         return row.clamp(0, self.R - 1), cu
+
+    def _gen_step(self):
+        """each slot's generated row this step: the step, held at its last row once its prompt is past max_tokens (finished: its
+        rows are computed, never read)"""
+        import torch
+
+        return torch.minimum(self.step_t, self.slot_S - 1)
 
     def _reorder(self, pidx) -> None:
         super()._reorder(pidx)
-        n, S = self.n, self.S
+        n = self.n
         for li in self.att:  # the slots' regions (prefix tail, template, generated so far) follow their beams
             for t in (self.ks[li], self.vs[li]):
                 view = t[:, :, self.N - n * self.rlen :].reshape(t.shape[0], t.shape[1], n, self.rlen, t.shape[3])
                 view.copy_(view[:, :, pidx])
             if self.sparse:
                 self.ik_own[li].copy_(self.ik_own[li][pidx])
+        src = self.gen_rows[pidx[self.gen_slot]] + self.gen_within - self.gen0  # a child's rows from its parent's
         for t in (self.cq, self.ck, self.cv, self.cg, self.cb):
-            gen = t[:, self.gen0 :].reshape(t.shape[0], n, S, -1)
+            gen = t[:, self.gen0 :]
             for x in range(gen.shape[0]):  # layer by layer: the gather's temporary is one layer's rows
-                gen[x].copy_(gen[x][pidx])
+                gen[x].copy_(gen[x][src])
         self.ring.copy_(self.ring[:, pidx])
         if self.ple_li >= 0:
             self.ple_ring.copy_(self.ple_ring[pidx])
@@ -390,7 +417,7 @@ class Decoder(decode.Decoder):
         e = torch.cat([f, f], -1)
         cos, sin = e.cos().to(x.dtype), e.sin().to(x.dtype)
         idx, cu = self._rows()
-        rows_new = self.gen_rows + self.step_t
+        rows_new = self.gen_rows + self._gen_step()
         self._step_positions()
         norm, inject_norm, inject_norm_moe = (
             (hk.norm8, hk.inject_norm8, hk.inject_norm_moe8) if m.hc_int8 else (hk.norm, hk.inject_norm, hk.inject_norm_moe)
@@ -558,7 +585,7 @@ class Decoder(decode.Decoder):
                 for d in kv[gi][1]:
                     d.pop(li, None)
         # the step's queries: a block per group's slots (Q of them, several blocks past 128) plus one per slot alone this step
-        self.nbq = G * -(-Q // 128) + n
+        self.nbq = G * -(-Q // QSLOTS) + n
         self.qs = torch.zeros((1, at.h, 128 * self.nbq, at.d), dtype=dt, device=dev)
         # the mask metadata (buffers on the model, one mask_mod closure per allocation)
         buf, self.mod = mask_buffers(m, N, n, dev)
@@ -581,7 +608,7 @@ class Decoder(decode.Decoder):
         self.dense.fill_(True)
         # the block mask of the common step (no slot in a query block of its own): tables in fixed tensors (a CUDA graph reads
         # them), one BlockMask over them; the slots' query rows in a fixed tensor too
-        self.nbq0 = G * -(-Q // 128)
+        self.nbq0 = G * -(-Q // QSLOTS)
         nbk = N // BLOCK
         self._mt = [
             torch.zeros((1, 1, self.nbq0), dtype=torch.int32, device=dev),
@@ -741,8 +768,8 @@ class Decoder(decode.Decoder):
             for gi in range(G):
                 shared = [s for s in range(gi * Q, (gi + 1) * Q) if not alone[s]]
                 p0, pc = self._slot_pblocks[gi * Q]
-                for a in range(0, max(len(shared), 1), 128):  # a group whose slots are all alone keeps an (unread) block
-                    ss = shared[a : a + 128]
+                for a in range(0, max(len(shared), 1), QSLOTS):  # a group whose slots are all alone keeps (unread) blocks
+                    ss = shared[a : a + QSLOTS]
                     kv = set(range(p0, p0 + pc))
                     for s in ss:
                         kv.update(range(int(self._roff[s] // BLOCK), int(last[s]) + 1))
