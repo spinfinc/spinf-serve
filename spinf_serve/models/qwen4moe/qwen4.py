@@ -61,6 +61,10 @@ class Qwen4Options:
     # research: the router logits from an fp32 product (the reference: a bf16 GEMM). The top-8 choice flips on near-ties when
     # the logits' rounding changes, and the flips compound over 40 layers (QWEN4.md §6): this knob measures that sensitivity
     router_fp32: bool = False
+    # extraction / generation (qwen4_decode): the decoding step captured once per chunk in a CUDA graph and replayed (~1,500
+    # launches per step otherwise, the Python of a step about as long as its kernels). A step some slot spends in a query block
+    # of its own (its visible length at a block multiple) runs eagerly
+    decode_graphs: bool = True
 
     @classmethod
     def parse(cls, text: str) -> "Qwen4Options":
