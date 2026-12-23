@@ -46,6 +46,18 @@ class Qwen4Options:
     moe_rows: int = 128
     # dequantize the int8 dense projections once at load (+1.4 GB on the card) instead of per call
     dense_cache: bool = False
+    # fast path: the hyper-connections' two GEMMs (down + inject, up) on the int8 tensor cores with their inputs and weights
+    # block-quantized (hc_kernels.down8 / up_mix8, QWEN4.md §12) instead of bf16 (hc_kernels.down / up_mix, the 0.1.4-0.1.5
+    # numerics). False reproduces the 0.1.5 reference bit for bit
+    hc_int8: bool = True
+    # fast path: the softmax top-k router in one Triton kernel (route_kernel) instead of torch's softmax + stable sort + gather:
+    # the same experts in the same order, the weights equal up to the last fp32 bit before their bf16 rounding (QWEN4.md §12).
+    # False, with hc_int8=False, is the 0.1.5 arithmetic
+    router_kernel: bool = True
+    # fast path, with hc_int8: the routed experts' outputs (the [T, 8, H] intermediate, the largest of the forward) written as
+    # int8 per (pair, 32 columns) with fp16 scales and summed from that form by the MoE tail kernel. +2 % throughput for a
+    # quantization of every expert output; the 11-set gate came out 0.3 lower than without it (QWEN4.md §12.5): off by default
+    moe_y_int8: bool = False
     # research: the router logits from an fp32 product (the reference: a bf16 GEMM). The top-8 choice flips on near-ties when
     # the logits' rounding changes, and the flips compound over 40 layers (QWEN4.md §6): this knob measures that sensitivity
     router_fp32: bool = False

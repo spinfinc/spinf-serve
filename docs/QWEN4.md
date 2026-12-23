@@ -6,9 +6,10 @@ dequantized per hit, 2,400 tokens/s) and the fast path (§10: a grouped W4A8 Tri
 GEMMs for the dense projections, the elementwise work compiled). The log-probs agree with vLLM's only to the precision the model
 itself allows (mean |Δ log-prob| 0.83, 85 % of argmax decisions on the slow path), which is far from the 0.1 / 99 % gate of the
 plan: §6 shows why no bf16 implementation can do better and what the gate has to become (task-level, §10.5). The fast path
-computes 18.8k packed tokens/s through the server on the decider100 job list after the second kernel round (§11; 1.3x vLLM's
-pure-compute rate, 1.55-1.74x vLLM in wall time on the same list, short of the 23k computed tokens/s aimed at), bit-identical across batch compositions, and equal to the
-slow path on four task-level sets within the model's own noise (§10.5).** Extraction decoding, images and CUDA graphs are not
+computes 21.8k packed tokens/s through the server on the decider100 job list after the third kernel round (§12; 18.8k after
+the second, §11; 1.5x vLLM's pure-compute rate, 1.8-2.0x vLLM in wall time on the same list, short of the 23k computed
+tokens/s aimed at), bit-identical across batch compositions, and equal to the slow path on the eleven task-level sets within
+the model's own noise (§10.5, §12.5).** Extraction decoding, images and CUDA graphs are not
 written; the manifest
 `spinf/qwen4-35b-a3b-int4` stays `planned` without a pinned revision. The code is `models/qwen4moe/` (`config.py`,
 `weights.py`, `hc.py`, `ple.py`, `moe.py`, `indexer.py` on the host; `model.py` the GPU model; `qwen4.py` the Stack); the tests
@@ -290,7 +291,8 @@ slow path stays as the reference (`mode=bf16`).
   (`h8`, scales `sh`), in the permuted column order the `down` kernel wants; `down` multiplies by the routing weight and writes
   bf16 `y [T, 8, H]`; the eight slots are summed in slot order in fp32 and the shared expert added (`fused.moe_out`). Padding rows
   are masked (never read, never written); no expert's work depends on another's. Tiles: `gate_up` BM 64 x BN 128, 8 warps, 2
-  stages (181 TOPS at 8,192 tokens); `down` BM 64 x BN 128, 4 warps, 3 stages (177 TOPS).
+  stages (181 TOPS at 8,192 tokens); `down` BM 64 x BN 128, 4 warps, 3 stages (177 TOPS). *(§12 replaced the column permutation
+  by a packing of the weights, `pair_pack`, and the K = 32 dots by K = 64 ones: the same arithmetic bit for bit, 40 % faster.)*
 - **Dense projections: block-scaled int8 GEMM** (`i8gemm.gemm_blk`, `Int8Linear(fast=True)`): the checkpoint's int8 g128 weights
   are used as they are (`[N, K]` int8 + `[N, K/128]` fp16 scales; `s (q - 128)` is never materialised), the activation int8 per
   token per 128-block, one exact int32 dot per block, scaled by `s_a x s_w` in fp32 in ascending K order. The GDN's q / k / v and
@@ -510,3 +512,142 @@ Parity against the shipped reference with fresh compile caches: `lp_exact_share 
 (`python -m spinf_serve --parity ... --passes 2`). `scripts/qwen4_score.py invariance` (39 two-option views spread over the
 fixture, alone vs packed vs reversed): **156 / 156 reads bit-identical**. The reference file is unchanged and the §10.5 gate
 does not need to be re-run: the fast path computes the same numbers as 0.1.4, faster.
+
+## 12. The third round: faster kernels, and the arithmetic changed under the gate
+
+§11 ended at 18,760 computed tokens/s through the server with the §10 arithmetic kept bit for bit, and concluded that 23k
+needed the arithmetic to change. This round did both halves: first the kernels that computed the same numbers faster (the
+expert GEMMs and the dense block GEMMs, bit-identical to 0.1.5), then three numerics changes, each an option of
+`Qwen4Options` whose `False` setting reproduces 0.1.5, enabled by default only after the §10.5 gate. Measured on the same RTX
+4090, `token_budget 8192`.
+
+### 12.1 What changed, bit-identically
+
+- **The expert kernels' instruction mix** (`quant/moe_w4a8.py`). The §10 kernels were not memory- or tensor-core-bound but
+  issue-bound: `cuobjdump` showed 1,054 instructions per 64 IMMA (tensor-core) instructions in `gate_up`, 255 registers with
+  spills. Three causes, three fixes: (1) the nibble dequantization did ~380 byte-shuffle instructions per 128-block (PRMT /
+  LOP3 / IADD3 on each nibble separately); it is now one `lop3` + `and` + `mad` over four packed int8 at a time in inline PTX
+  (`_lo4`, `_hi4`: `(q & 0x0F0F0F0F) ^ 0x08080808`, then `+ 30 x (bit 3)` sign-extends each nibble, 8 instructions per 16
+  values); (2) Triton 3.8 compiles an int8 `tl.dot` with K = 128 into ~290 fragment-repacking instructions per 64 IMMA, a K = 64
+  dot into none, so every dot is K = 64, accumulated in int32 (exact: the same integers); (3) the column permutation of the
+  activations (`permute_cols`, one gather per layer) is gone: the weights are packed once at load so that byte `t` of a
+  128-block holds inputs `t` and `t + 64` (`pair_pack`), the low nibbles are one 64-group and the high nibbles the next - two
+  K = 64 dots per block on activations in their natural order. `gate_up` 1.30 -> 0.91 ms at 6,400 tokens (165 -> 237 TOPS),
+  `down` 0.63 -> 0.56 (170 -> 193), both bit-identical (`tests/test_moe_w4a8.py` checks the shipped arithmetic against an
+  fp64 emulation to the last bit of the sigmoid). Register caps (`maxnreg`), BM 128, 16 warps, a two-half tile and a
+  per-token activation scale were all tried: slower, or (the last) a numerics change for +15 % that the gate was not worth.
+- **The dense block GEMM in K = 64 steps** (`i8gemm._gemm_blk`, every int8 projection: GDN in / out, attention qkv / o, shared
+  expert, lm head): the same finding as (2) above - the 128-block's two 64-steps accumulate in one int32 partial, then scale
+  as before; tile `BM 64 x BN 128`, 2 stages, 4 warps (`BLK_CONFIG`). 310-394 TOPS over the model's shapes (272-349 before),
+  bit-identical on all of them (`tests/test_i8gemm_blk.py`).
+
+### 12.2 What changed under the gate (each a `Qwen4Options` field; `False` = 0.1.5 numerics)
+
+- **`hc_int8` - the hyper-connection GEMMs in int8** (`hc_kernels.py`, the `8` kernels). The norm kernels (`norm8`,
+  `inject_norm8`, `inject_norm_moe8`) write the normed streams as int8 per (row, 128-block) with fp32 scales plus the per-stream
+  `rsqrt` (`rs`) instead of bf16 `[T, 8192]`; `down8` runs the `[T, 8192] x [8192, 256 + 16]` down / inject projection as an
+  int8 GEMM against block-quantized weights (`quantize_w8`, int8 per 128 inputs, fp32 scales) with the silu epilogue, and
+  quantizes its `[T, 256]` output per block for `up_mix8`, which runs the up projection in int8 and rebuilds the bf16 normed
+  streams from the residual and `rs` bit for bit (so `sigmoid(up) x normed` sees exactly the §11 normed values). Half the HC
+  traffic, tensor cores in int8: `down` 0.32 -> 0.13 ms, `up_mix` 0.29 -> 0.23, the three norm kernels -15 % at 6,400 rows.
+  The numerics: the normed input is int8-quantized (rel. rms error 0.9 %), the block input `u` too (0.3 %); the residual
+  stream itself is never quantized.
+- **`router_kernel` - the top-k router in one kernel** (`route_kernel.py`): fp32 softmax, eight rounds of (max, lowest index
+  among ties), renormalisation, bf16 out; the same experts in the same order as `moe.route_logits` (its stable descending sort),
+  the weights equal up to the last fp32 bit before the bf16 rounding (the softmax sum's order). Replaces a softmax, a radix
+  sort of 256 x T keys, two gathers and a renorm: ~60 ms per profiled slice -> 15.
+- **`moe_y_int8` - the expert outputs as int8** (`moe_w4a8.down(..., y_int8=True)`, **off by default**): the `[T, 8, 2048]`
+  intermediate, the forward's largest, written as int8 per (pair, 32 columns) with fp16 scales (absmax / 127) and dequantized
+  by the MoE tail kernel as it sums the slots; half its traffic. `down` itself runs at the same speed (it is issue-bound, not
+  write-bound), the tail kernel reads half as much (0.58 -> 0.47 ms at 6,800 rows): +2.3 % in the process bench. Every expert
+  output carries a quantization error of up to half a step of its 32-block (rel. rms 0.6 % on random data), and the gate run
+  with it came out 0.3 lower in the mean than without (12.5): kept as an option, not the default.
+
+### 12.3 Speed, step by step (the first 700 decider100 jobs, 453,066 packed tokens, second pass in the process)
+
+| step | GPU busy tok/s | wall tok/s | numerics |
+|---|---:|---:|---|
+| 0.1.5 fast path (§11) | 19,494 | 18,759 | the reference |
+| + expert kernels (pair_pack, K = 64 dots, packed dequant) and dense GEMM in K = 64 steps | 20,880 | 20,029 | bit-identical |
+| + `hc_int8` | 22,351 | 21,326 | changed |
+| + `router_kernel` | **22,793** | **21,801** | last-bit weights; this is the default, measured below |
+| + `moe_y_int8` (option, off) | 23,317 | 22,184 | changed |
+
+The parity fixture's 29,585 tokens are not a throughput measure here (see 12.5). Peak memory 20.74 GiB (21.05 in §11: the
+bf16 HC weights became int8).
+
+**The profile after** (the default; the 150-job slice, 44,442 tokens, 7 forwards, 1,866 ms of GPU busy against 2,194 in §11:
+42.0 us per token, 49.4 before). Experts 408 ms (`gate_up` 232, `down` 176; 512 before), block int8 GEMMs 326 (369 before),
+HC GEMMs 217 (`up_mix8` 125, `down8` 92; 332 before), the MoE tail 147 (164 before; 119 with `moe_y_int8`), the
+attention-side `inject_norm8` 84 (101), GDN recurrence 117 + chunk kernels 61 (unchanged), GDN `pre` 44 / `post_q` 31, flex
+105 (68 in the attention template, the rest the scatter into the stream layout and back), the lm head GEMM 41 and its softmax
+31, input copies 30, PLE 27, the router 15 (its softmax, sort and gathers were 60), the plan's radix sort 10. 3,397 device
+ops per forward (3,837 before).
+
+Where it stands: the two expert kernels are 22 % of the time at 190-240 TOPS where the dense block GEMM reaches 310-394 and
+`torch._int_mm` 463; their SASS is still 60 % non-tensor-core instructions (the group scaling in fp32, the address arithmetic
+of the gathered rows). The dense GEMMs are 18 %; the `[T, 8192]` passes (the three norm kernels and `up_mix8`, 23 %) run at
+the card's bandwidth on int8 now. The GDN recurrence (`_recurrent`, 6 %) is the token-by-token scan over the short segments
+with one program per (segment, head, 32 values) and does not fill the card on a batch of long segments; the next step there
+would be the chunked kernel for middle lengths (a numerics change: the two kernels round differently). Beyond these, what is
+left is small: the expert sort as a counting sort (~10 ms), the `_quant` of the expert input fused into `up_mix8` (~15 ms).
+
+### 12.4 Through the engine server (the §10.4 client: 2,211 jobs, 1,409,375 packed tokens)
+
+| | GPU busy | packed tok/s (computed) | wall | prompt tok/s (wall) |
+|---|---:|---:|---:|---:|
+| 0.1.5 fast path, second pass (§11.3) | 75.1 s | 18,760 | 77.5 s | 41,280 |
+| this round, first pass on a fresh server | 65.4 s | 21,544 | 67.8 s | 47,200 |
+| this round, second pass | 64.7 s | **21,795** | 66.5 s | **48,100** |
+
++16 % over 0.1.5 through the server (the process bench says +17 %: the server's share of host work is unchanged). Against vLLM
+on the same job list (§10.4: 120-135 s with prefix caching, 13.8-14.8k computed tok/s without) the engine runs 1.8-2.0x the
+wall and 1.5x the computed rate. **The 23k target is not reached: 21.8k is where this round ends**, 5 % short; the
+`moe_y_int8` option would add ~2 % of it at a quality cost (12.5).
+
+### 12.5 The gate
+
+The §10.5 gate (the eleven lab sets on the engine through the server, `DECIDER_ENGINE_CHAT=qwen4-prefill`), each
+numerics variant one run; the sets are deterministic (batch-invariant), so a run is the number:
+
+| set | 0.1.5 fast path | `hc_int8` + `router_kernel` (the default) | + `moe_y_int8` (option) |
+|---|---:|---:|---:|
+| judgebench | 77.43 | 77.43 (+0.00) | 78.29 (+0.86) |
+| circa | 78.40 | 78.30 (-0.10) | 78.30 (-0.10) |
+| winogrande | 83.58 | 84.61 (+1.03) | 84.85 (+1.27) |
+| fpb | 72.77 | 73.22 (+0.45) | 72.62 (-0.15) |
+| bbh | 66.89 | 66.80 (-0.09) | 66.96 (+0.07) |
+| jevbench | 82.88 | 79.28 (-3.60) | 78.38 (-4.50) |
+| tabfact | 84.68 | 85.67 (+0.99) | 84.18 (-0.50) |
+| contractnli | 80.92 | 80.97 (+0.05) | 80.92 (+0.00) |
+| belebele | 96.40 | 96.67 (+0.27) | 96.67 (+0.27) |
+| truthfulqa | 82.39 | 84.33 (+1.94) | 83.28 (+0.89) |
+| ragtruth | 77.96 | 78.70 (+0.74) | 78.11 (+0.15) |
+| **mean** | **80.39** | **80.54** (+0.15) | **80.23** (-0.16) |
+
+The default passes on the mean (+0.15; vLLM 79.99, the slow path 80.17). One set moves by more than a point: jevbench, 111
+items, where the drop is 3 of its 6 `score` items (6 / 6 -> 3 / 6; the slow path had 5 / 6) and one of the 105 `choice+noul`
+items (81.90 -> 80.95) - near-ties on a set whose one-item step is 0.9 points, the same size as the gains on winogrande,
+tabfact and truthfulqa. With `moe_y_int8` the mean is 0.3 lower and jevbench loses two more `choice` items, so that option is
+off by default. Read with §6 in mind: every numerics variant of this model, vLLM included, scatters the near-tie decisions
+this way; the mean over the eleven sets is what the gate can judge.
+
+**Parity.** The default against the 0.1.5 reference (`fixtures/wikinews_20261024.spinf-qwen4-35b-a3b-int4.json.gz`, fresh
+caches, two passes): `lp_exact_share 0.0`, mean |Δ log-prob| 0.504, max 6.25, raw-score correlation 0.968, sign agreement
+94.1 % on the 1,344 reads - the same distance the slow path and vLLM sit from each other (§6: mean 0.83 - 0.90), smaller.
+The new reference `fixtures/wikinews_20261024.spinf-qwen4-35b-a3b-int4.r3.json.gz` was recorded from a fresh cache and
+reproduced from a second fresh cache at `lp_exact_share 1.0`, `lp_max_abs 0.0` (two passes each). The 0.1.5 numerics
+(`SPINF_STACK_OPTIONS=hc_int8=0,router_kernel=0`) against the 0.1.5 reference, fresh caches: `lp_exact_share 1.0`,
+`lp_max_abs 0.0` - the 12.1 kernel rewrites are bit-identical on the whole model, not only in the unit tests.
+`scripts/qwen4_score.py invariance` on the default (39 two-option views, alone vs packed vs reversed): **156 / 156 reads
+bit-identical** - the new kernels keep the one-row-per-program / fixed-tile rule (the router kernel works one row at a time,
+the int8 HC GEMMs and the expert kernels use fixed constexpr tiles, no split-K, no atomics).
+
+### 12.6 What remains
+
+The target is 5 % away and the bit-identical pool is spent (12.3). The expert kernels are the lever: 22 % of the time at half
+the dense GEMM's TOPS, issue-bound on the fp32 group scaling and the gathered-row addressing; folding the activation scale into
+a per-token scale was +15 % on the kernel (a numerics change the gate was not asked about) and a Hopper-style wgmma / TMA
+path is not available on this card. The GDN recurrence (6 %) would take the chunked kernel on middle-length segments (a
+numerics change). `moe_y_int8` is in the tree for +2 % if a later gate run reads its jevbench differently. Extraction decoding,
+images and CUDA graphs are where §8 left them.

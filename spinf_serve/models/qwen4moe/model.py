@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spinf_serve.models.qwen4moe import gdn_kernels, hc, hc_kernels, moe
+from spinf_serve.models.qwen4moe import gdn_kernels, hc, hc_kernels, moe, route_kernel
 from spinf_serve.models.qwen4moe import ple as plemod
 from spinf_serve.models.qwen4moe.fused import Fused
 from spinf_serve.models.qwen4moe.weights import Checkpoint
@@ -404,15 +404,18 @@ def tree_attention(flex, q, k, v, mask, scale, sidx=None):
 
 class Experts(nn.Module):
     """the routed experts of one layer, packed (weights.StackedExperts on the card): gate_up_q [E, 2 I, H / 2] uint8 nibbles (the
-    even input in the low nibble) + gate_up_s [E, 2 I, H / G] fp16, down_q [E, H, I / 2] + down_s [E, H, I / G]; an expert's bf16
-    weights are made for the call: (nibble - 8) * scale in fp32, one rounding (weights.dequant)"""
+    even input in the low nibble; on the fast path repacked once into the kernels' block-paired order, moe_w4a8.pair_pack) +
+    gate_up_s [E, 2 I, H / G] fp16, down_q [E, H, I / 2] + down_s [E, H, I / G]; on the slow path an expert's bf16 weights are
+    made for the call: (nibble - 8) * scale in fp32, one rounding (weights.dequant)"""
 
-    def __init__(self, st, device):
+    def __init__(self, st, device, fast: bool = False):
         super().__init__()
-        self.register_buffer("gate_up_q", st.gate_up_q.to(device))
+        pack = moe_w4a8.pair_pack if fast else (lambda q: q)
+        self.register_buffer("gate_up_q", pack(st.gate_up_q.to(device)))
         self.register_buffer("gate_up_s", st.gate_up_s.to(device))
-        self.register_buffer("down_q", st.down_q.to(device))
+        self.register_buffer("down_q", pack(st.down_q.to(device)))
         self.register_buffer("down_s", st.down_s.to(device))
+        self.fast = fast
         self.group = st.group
         self.n, self.inter, self.hidden = st.gate_up_q.shape[0], st.gate_up_q.shape[1] // 2, st.down_q.shape[1]
 
@@ -423,9 +426,11 @@ class Experts(nn.Module):
         return (w * s.float()[:, :, None]).view(N, -1).to(torch.bfloat16)
 
     def gate_up(self, e: int):
+        assert not self.fast, "the slow path's dequantization reads the checkpoint's nibble order"
         return self._dq(self.gate_up_q[e], self.gate_up_s[e], self.group)  # [2 I, H]
 
     def down(self, e: int):
+        assert not self.fast
         return self._dq(self.down_q[e], self.down_s[e], self.group)  # [H, I]
 
 
@@ -440,6 +445,8 @@ class MoE(nn.Module):
         self.top_k, self.norm_topk = tc.num_experts_per_tok, tc.norm_topk_prob
         self.inter = tc.moe_intermediate_size
         self.router_fp32 = False
+        self.router_kernel = False  # Qwen4Options.router_kernel: the top-k in one Triton kernel (route_kernel) on the fast path
+        self.y_int8 = False  # Qwen4Options.moe_y_int8: the experts' outputs as int8 + block scales (moe_w4a8.down) on the fast path
 
     def forward_fast(self, x, rows: int, f: Fused):
         """the fast path -> (y [R, k, H] bf16: each routed expert's output times its routing weight, shared [R, H] bf16, the
@@ -450,7 +457,8 @@ class MoE(nn.Module):
                 sgl = rowgemm.linear(x, self.shared_gate_w)  # [R, 1]
             else:  # the router's and the shared gate's logits from one GEMM (a row's logit does not depend on the GEMM's width)
                 logits = rowgemm.linear(x, self.gate_sg_w)  # [R, E + 1]
-                w, idx = moe.route_logits(logits[:, : self.n_experts], self.top_k, self.norm_topk)
+                router = route_kernel.route_logits if self.router_kernel else moe.route_logits
+                w, idx = router(logits[:, : self.n_experts], self.top_k, self.norm_topk)
                 sgl = logits[:, self.n_experts :]
         ex = self.experts
         with section("moe.quant"):
@@ -458,8 +466,8 @@ class MoE(nn.Module):
         with section("moe.sort"):
             sp, be = f.moe_plan(idx, ex.n)
         with section("moe.gemm"):
-            h8, sh = moe_w4a8.gate_up(moe_w4a8.permute_cols(x8), sx, sp, be, ex.gate_up_q, ex.gate_up_s, ex.inter, self.top_k)
-            y = moe_w4a8.down(h8, sh, sp, be, ex.down_q, ex.down_s, w.contiguous(), self.top_k)
+            h8, sh = moe_w4a8.gate_up(x8, sx, sp, be, ex.gate_up_q, ex.gate_up_s, ex.inter, self.top_k)
+            y = moe_w4a8.down(h8, sh, sp, be, ex.down_q, ex.down_s, w.contiguous(), self.top_k, y_int8=self.y_int8)
         with section("moe.shared"):
             sh_out = self.shared_down(f.glu(i8gemm.gemm_blk(x8, sx, self.shared_gate_up.q, self.shared_gate_up.s)))
         return y, sh_out, sgl
@@ -518,11 +526,17 @@ class Layer(nn.Module):
         """no-op: the slow path's layers are not compiled (data-dependent expert loops and the indexer's per-path work would
         graph-break everywhere); the Scorer compiles layers when EngineConfig.compile is set, so this keeps `serve` working"""
 
-    def gated_residual(self, normed, role: str, model, f: Fused):
+    def gated_residual(self, x, normed, role: str, model, f: Fused):
         """hc.gated_residual on the fast path (hc_kernels) from the already normed streams (hc_kernels.norm / inject_norm): one
         fixed-tile GEMM for down and inject together with the silu / sigmoid in its epilogue, the fused up GEMM + mix -> (block
-        input [T, H], injection weights [T, S] or None)"""
+        input [T, H], injection weights [T, S] or None). With hc_int8 (QWEN4.md §12) normed is the quantized triple of the norm8
+        kernels and both GEMMs run in int8 (down8 / up_mix8, the latter rebuilding the bf16 normed values from x)"""
         S = model.tc.hc_count
+        if model.hc_int8:
+            nw = getattr(self, f"{role}_norm_w")
+            dq, ds = getattr(self, f"{role}_down_inj_q"), getattr(self, f"{role}_down_inj_s")
+            uq, us = getattr(self, f"{role}_up_q"), getattr(self, f"{role}_up_s")
+            return hc_kernels.gated_residual8(x, normed, dq, ds, uq, us, nw, uq.shape[1], S)
         up_w = getattr(self, f"{role}_up_w")
         u, inj = hc_kernels.down(normed, getattr(self, f"{role}_down_inj_w"), up_w.shape[1], S)  # inj None: the final mixer
         return hc_kernels.up_mix(u, up_w, normed, S), inj
@@ -532,20 +546,26 @@ class Layer(nn.Module):
         final mixer); normed is this layer's attention norm (from the previous layer's inject_norm or Qwen4Model.forward)"""
         f = model.f
         S = model.tc.hc_count
+        hk = hc_kernels
+        norm, inject_norm, inject_norm_moe = (
+            (hk.norm8, hk.inject_norm8, hk.inject_norm_moe8) if model.hc_int8 else (hk.norm, hk.inject_norm, hk.inject_norm_moe)
+        )
         if self.ple is not None:
             with section("ple"):
                 x = x + self.ple_forward(x, inp, model, f)
-                normed = hc_kernels.norm(x, self.attn_norm_w, S, self.eps)
+                normed = norm(x, self.attn_norm_w, S, self.eps)
         with section("hc.gated_residual"):
-            h, inj = self.gated_residual(normed, "attn", model, f)
+            h, inj = self.gated_residual(x, normed, "attn", model, f)
         h = self.mixer(h, inp.plan, model.rec_idx, f) if self.kind == "linear_attention" else self.mixer(h, cos, sin, inp, model)
         with section("hc.inject"):
-            x, normed = hc_kernels.inject_norm(x, h, inj, self.mlp_norm_w, S, self.eps)
+            x, normed = inject_norm(x, h, inj, self.mlp_norm_w, S, self.eps)
         with section("hc.gated_residual"):
-            h, inj = self.gated_residual(normed, "mlp", model, f)
+            h, inj = self.gated_residual(x, normed, "mlp", model, f)
         y, sh_out, sgl = self.moe.forward_fast(h, model.rows, f)
         with section("moe.combine"):  # the slot sum, the shared expert, the injection and the next norm in one pass
-            return hc_kernels.inject_norm_moe(x, y, sh_out, sgl, inj, next_norm_w, S, self.eps)
+            if self.moe.y_int8:
+                return inject_norm_moe(x, y[0], sh_out, sgl, inj, next_norm_w, S, self.eps, sy=y[1])
+            return inject_norm_moe(x, y, sh_out, sgl, inj, next_norm_w, S, self.eps)
 
     def ple_forward(self, x, inp: Inputs, model, f: Fused):
         """ple.ple_forward with the gate and the conv compiled (the two projections as fixed-tile GEMMs)"""
@@ -643,12 +663,12 @@ class Qwen4Model(nn.Module):
         cos, sin = e.cos().to(x.dtype), e.sin().to(x.dtype)
         x = x.repeat(1, S)
         if self.f is not None:
-            normed = hc_kernels.norm(x, self.layers[0].attn_norm_w, S, self.eps)
+            normed = (hc_kernels.norm8 if self.hc_int8 else hc_kernels.norm)(x, self.layers[0].attn_norm_w, S, self.eps)
             for i, layer in enumerate(self.layers):
                 nxt = self.layers[i + 1].attn_norm_w if i + 1 < len(self.layers) else self.mix_norm_w
                 x, normed = layer.forward_fast(x, normed, cos, sin, inp, self, nxt)
             with section("hc.gated_residual"):
-                h, _ = Layer.gated_residual(self, normed, "mix", self, self.f)
+                h, _ = Layer.gated_residual(self, x, normed, "mix", self, self.f)
                 return h
         for layer in self.layers:
             x = layer(x, cos, sin, inp, self)
@@ -694,6 +714,13 @@ def build_model(cfg, model_dir: str, device, options):
         w = ck.int8(module)
         return Int8Linear(w.q.to(device), w.s.to(device), w.group, rows, options.dense_cache and not fast, fast)
 
+    def set_hc_int8(owner, role: str, down_inj_w, up_w):
+        for name, (q, sc) in ((f"{role}_down_inj", hc_kernels.quantize_w8(down_inj_w)), (f"{role}_up", hc_kernels.quantize_w8(up_w))):
+            owner.register_buffer(f"{name}_q", q)
+            owner.register_buffer(f"{name}_s", sc)
+
+    model.hc_int8 = fast and options.hc_int8
+
     for li in range(n_layers):
         layer = model.layers[li]
         p = f"layers.{li}."
@@ -705,9 +732,14 @@ def build_model(cfg, model_dir: str, device, options):
             if fast:  # down and inject as one GEMM (hc_kernels.down): [R + NI, S H]; the separate weights are the slow path's
                 w = torch.cat([bf16(pre + "input_mix_weight_down.weight"), bf16(pre + "block_inject_weight.weight")])
                 R = w.shape[0] - tc.hc_count
-                setattr(layer, f"{role}_down_inj_w", nn.Parameter(hc_kernels.pad_down_inj(w, R, tc.hc_count), requires_grad=False))
+                w = hc_kernels.pad_down_inj(w, R, tc.hc_count)
                 delattr(layer, f"{role}_down_w")
                 delattr(layer, f"{role}_inject_w")
+                if options.hc_int8:  # both HC GEMMs block-int8 (hc_kernels.down8 / up_mix8): the bf16 copies are not kept
+                    set_hc_int8(layer, role, w, getattr(layer, f"{role}_up_w"))
+                    delattr(layer, f"{role}_up_w")
+                else:
+                    setattr(layer, f"{role}_down_inj_w", nn.Parameter(w, requires_grad=False))
         m = layer.mixer
         if layer.kind == "linear_attention":
             la = p + "linear_attn."
@@ -736,6 +768,8 @@ def build_model(cfg, model_dir: str, device, options):
             m.idx_k_norm_w = param(sa + "indexer.k_layernorm.weight")
         mo = layer.moe
         mo.router_fp32 = options.router_fp32
+        mo.router_kernel = options.router_kernel
+        mo.y_int8 = options.hc_int8 and options.moe_y_int8  # the int8 tail kernel is the hc_int8 one
         mo.gate_w = param(p + "mlp.gate.weight")
         mo.shared_gate_w = param(p + "mlp.shared_expert_gate.weight")
         mo.n_experts = mo.gate_w.shape[0]
@@ -747,7 +781,7 @@ def build_model(cfg, model_dir: str, device, options):
             mo.shared_gate = int8(p + "mlp.shared_expert.gate_proj")
             mo.shared_up = int8(p + "mlp.shared_expert.up_proj")
         mo.shared_down = int8(p + "mlp.shared_expert.down_proj")
-        mo.experts = Experts(ck.stack_experts(li), device)
+        mo.experts = Experts(ck.stack_experts(li), device, fast)
         if li in tc.ple_layers:
             pp = p + "ple."
             layer.ple = {
@@ -773,7 +807,10 @@ def build_model(cfg, model_dir: str, device, options):
     model.mix_norm_w = param("hyper_connection_mixer.hc_norm.weight")
     model.mix_down_w = param("hyper_connection_mixer.input_mix_weight_down.weight")
     model.mix_up_w = param("hyper_connection_mixer.input_mix_weight_up.weight")
-    if fast:
+    if fast and options.hc_int8:
+        set_hc_int8(model, "mix", model.mix_down_w, model.mix_up_w)  # the final mixer has no injection: [R, S H]
+        del model.mix_down_w, model.mix_up_w
+    elif fast:
         model.mix_down_inj_w = model.mix_down_w  # the final mixer has no injection
     model._lm_weight = bf16("lm_head.weight")
     model._readout = None
@@ -788,7 +825,9 @@ def build_model(cfg, model_dir: str, device, options):
         model.f = Fused(options.fuse, compile_options(cfg))
     # the indexer's selection table for the longest stream the packer makes (whole blocks up to the token budget), once
     model.selection_buffers((cfg.token_budget + BLOCK - 1) // BLOCK * BLOCK, device)
-    model._quant = "int4-g64-int8-g128-w4a8" if fast else "int4-g64-int8-g128-bf16"  # the fast path / the reference numerics
+    # the fast path (its HC GEMMs in int8 since round 3, "-hc8"; hc_int8=0: the 0.1.4 / 0.1.5 numerics) / the reference path
+    tag = "int4-g64-int8-g128-w4a8" + ("-hc8" if model.hc_int8 else "") + ("-y8" if fast and model.layers[0].moe.y_int8 else "")
+    model._quant = tag if fast else "int4-g64-int8-g128-bf16"
     model._scale_table = None
     model._media = None
     model._options = options
