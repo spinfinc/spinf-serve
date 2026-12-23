@@ -3,10 +3,13 @@
 # generation, no media). The checkpoint and its recipe: quantizations/qwen4-35b-a3b-int4 on the Hub repo.
 id = "spinf/qwen4-35b-a3b-int4"
 name = "spinf Qwen4 35B-A3B"
-aliases = []
+aliases = ["qwen4-35b-a3b-s"]   # the hosted service's name for this model (its small, int4 configuration)
 family = "qwen4moe"
 capabilities = ["score"]
 media = []
+# an instruction-tuned model that reads right only inside its chat template: the engine frames every public request (frames.py,
+# docs/QWEN4.md §13); SPINF_FRAME=none for a client that frames its own prompts
+frame = "qwen4"
 
 [source]
 repo = "spinf/qwen4-35b-a3b-int4"

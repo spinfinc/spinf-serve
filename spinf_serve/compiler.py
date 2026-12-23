@@ -206,11 +206,12 @@ def _check_length(filled_ids: list[list[int]], max_query_tokens: int | None, par
 
 
 def _spec(
-    tok, q: Query, param: str, case_insensitive: bool, floor_default: bool, lim: Limits, unlimited: bool = False
+    tok, q: Query, param: str, case_insensitive: bool, floor_default: bool, lim: Limits, unlimited: bool = False, frame=None
 ) -> "QuerySpec | ExtractSpec":
     """unlimited: the query belongs to a pack of the call, whose filled templates are exempt from the caller's query limit (a pack
-    is sized by its author; the decider frame lists every option and runs over the default 256 tokens)"""
-    tpl = Template(q.template, f"{param}.template")
+    is sized by its author; the decider frame lists every option and runs over the default 256 tokens). frame: the model's chat
+    frame (frames.Frame): the template's cue line opens the assistant turn"""
+    tpl = Template(frame.wrap_template(q.template) if frame else q.template, f"{param}.template")
     max_query_tokens = None if unlimited else lim.max_query_tokens
     if tpl.kind != "score":
         return _xspec(tok, q, tpl, param, max_query_tokens)
@@ -271,10 +272,13 @@ def compile_request(
     max_tokens: int | None = None,
     x_batched: bool = True,
     pack_groups: frozenset[str] = frozenset(),
+    frame=None,
 ) -> Compiled:
     """max_tokens: the engine's largest single input (EngineConfig.max_tokens); a content over half the budget runs alone in its
     own stream (packer: solo) instead of being split and re-sent. pack_groups: the query groups of the call's packs: their templates
-    are exempt from the caller's query limit and their query tokens are counted apart (usage.packs)"""
+    are exempt from the caller's query limit and their query tokens are counted apart (usage.packs). frame: the model's chat frame
+    (frames.Frame, None = none): the content is wrapped as the user turn and every template's cue line opens the assistant turn;
+    the floor prompts get the same frame around the template alone. The frame's tokens count as content / floor tokens"""
     max_tokens = max(budget, max_tokens or budget)
     sc = req.scoring
     lim = req.limits
@@ -288,7 +292,7 @@ def compile_request(
     def spec_of(q: Query, param: str) -> "QuerySpec | ExtractSpec":
         s = specs.get(id(q))
         if s is None:
-            s = specs[id(q)] = _spec(tok, q, param, sc.case_insensitive, sc.empty_floor, lim, q.group in pack_groups)
+            s = specs[id(q)] = _spec(tok, q, param, sc.case_insensitive, sc.empty_floor, lim, q.group in pack_groups, frame)
         return s
 
     bos = bos_ids(tok)
@@ -298,7 +302,9 @@ def compile_request(
         if inp.id in ids_seen:
             raise Rejected("duplicate_id", f"input id {inp.id!r} is used twice.", f"inputs.{i}.id")
         ids_seen.add(inp.id)
-        contents.append(_content(tok, content_segments(inp, f"inputs.{i}", lim), bos, media_ids, f"inputs.{i}"))
+        segs = content_segments(inp, f"inputs.{i}", lim)
+        contents.append(_content(tok, frame.wrap_content(segs) if frame else segs, bos, media_ids, f"inputs.{i}"))
+    floor_prefix = bos + (_tok(tok, [frame.head], False)[0] if frame else [])
 
     items: list[tuple[object, int, GroupedTree]] = []
     layout: list[list[tuple[QuerySpec, object, int]]] = []
@@ -467,7 +473,7 @@ def compile_request(
             ]
         layout.append(entries)
     if floor_suffix:
-        items += [(("floor",), first, t) for first, t in _split(bos, floor_suffix, floor_plans, budget)]
+        items += [(("floor",), first, t) for first, t in _split(floor_prefix, floor_suffix, floor_plans, budget)]
     processed = (
         sum(t.n_tokens for _, _, t in items)
         + sum(len(j.prefix) + sum(len(p.ids) for p in j.prompts) for j in extract_jobs)

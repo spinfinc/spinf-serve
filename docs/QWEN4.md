@@ -651,3 +651,27 @@ a per-token scale was +15 % on the kernel (a numerics change the gate was not as
 path is not available on this card. The GDN recurrence (6 %) would take the chunked kernel on middle-length segments (a
 numerics change). `moe_y_int8` is in the tree for +2 % if a later gate run reads its jevbench differently. Extraction decoding,
 images and CUDA graphs are where §8 left them.
+
+## 13. The chat frame is the engine's (0.1.7)
+
+Qwen4 is an instruction-tuned model and reads right only inside its chat template: the gates of §6, §10 and §12 and the model
+card's numbers were all measured with the lab's `qwen4-prefill` frame around every prompt, applied by the client. Until 0.1.6 a
+`/v1/score` client had to do the same (the index study did: the content as `<|im_start|>system\nReasoning effort is set to
+off.<|im_end|>\n<|im_start|>user\n` + text, the template as `<|im_end|>\n<|im_start|>assistant\n<think></think>` + cue), which
+no hosted-API client can be expected to do. From 0.1.7 the engine applies the frame itself (`frames.py`, named by the manifest:
+`frame = "qwen4"`):
+
+- the content is the user turn: `head + content.rstrip()`, read once per input as before (media, if a model with a frame had any,
+  stay inside the turn);
+- each template's cue line, the text after its last newline up to the slot, opens the assistant's reply: `body.rstrip() + tail +
+  cue`, the options read where they were. A template without a newline is all cue. The index's `"\n\nAs a result, X is likely
+  to{?}"` becomes `<|im_end|>\n<|im_start|>assistant\n<think></think>As a result, X is likely to{?}`, exactly the study's
+  client-side frame, and reads bit-identically to it;
+- the empty-floor prompt is the same frame around the template alone (`head + body + tail + cue`), as the lab's floor read;
+- the frame's tokens (about 20 per input) count as content tokens in `usage`;
+- raw prompts (the trusted score path, the parity fixtures and `spinf-serve parity`) are not framed: a trusted caller frames its
+  own prompts, and the parity references of `fixtures/README.md` stay valid.
+
+`SPINF_FRAME=none` (or `--frame none`) turns it off for a client that frames its own prompts (the lab's harness, say): a
+client-framed prompt sent to a framing engine would be framed twice. The model also answers to the hosted name `qwen4-35b-a3b-s`
+(manifest alias) from 0.1.7.

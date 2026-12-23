@@ -25,6 +25,9 @@ class EngineConfig:
     model_dir: str = ""
     # one of QUANTS; empty = auto for the card (models/gemma4.py auto_quant: fp8s where the card has fp8 and the model its scales)
     quant: str = ""
+    # the chat frame public requests are wrapped in (frames.py: `qwen4`); empty / none = prompts are read as sent. A manifest sets
+    # the model's (Qwen4 reads right only inside its chat template); `none` for a client that frames its own prompts
+    frame: str = ""
     # packed tokens per forward: 16k is the fastest for news-length content on a 4090
     token_budget: int = 16384
     # the largest single input (content + its prompts) the engine runs: one over token_budget runs alone in its own stream (a
@@ -89,6 +92,9 @@ class EngineConfig:
             raise ValueError(f"lm_head {self.lm_head!r}: one of {', '.join(LM_HEADS)}")
         if self.warmup not in WARMUPS:
             raise ValueError(f"warmup {self.warmup!r}: one of {', '.join(WARMUPS)}")
+        from spinf_serve import frames
+
+        frames.get(self.frame)  # a known frame or none
 
     @classmethod
     def from_manifest(cls, name: str, **overrides) -> "EngineConfig":

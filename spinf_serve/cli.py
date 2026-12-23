@@ -46,6 +46,7 @@ def add_server_flags(p: argparse.ArgumentParser) -> None:
         help="before the server is ready: full = every compile a request could pay (default), short = short streams only, none",
     )
     e.add_argument("--stack-options", default=None, help="research knobs of the model family as key=value,key=value")
+    e.add_argument("--frame", default=None, help="the chat frame public requests are wrapped in (qwen4; default: the manifest's); none")
     s = p.add_argument_group("server")
     s.add_argument("--host", default=None)
     s.add_argument("--port", type=int, default=None)

@@ -218,7 +218,7 @@ class ScoreService:
         """a protocol request (protocol.ScoreRequest) -> {results, warnings, usage, detail, system_fingerprint, timing, engine}: the
         engine-internal shape (the server builds the public envelope around it). pack_groups: the query groups of the call's packs
         (compiler.compile_request). Raises protocol.Rejected before any GPU work when a check fails"""
-        from spinf_serve import compiler, protocol
+        from spinf_serve import compiler, frames, protocol
 
         if self.scorer is None:
             raise RuntimeError("model not loaded")
@@ -236,6 +236,7 @@ class ScoreService:
             self.scorer.max_tokens,
             self.cfg.x_batched,
             pack_groups,
+            frames.get(self.cfg.frame),
         )
         compile_s = time.perf_counter() - tc  # parsing, media decoding, tokenization: on the CPU, before the GPU lock
         torch = self.scorer.torch

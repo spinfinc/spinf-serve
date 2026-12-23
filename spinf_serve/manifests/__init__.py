@@ -55,6 +55,9 @@ class Manifest(BaseModel):
     head: Literal["lm_head", "readout"] = "lm_head"
     capabilities: list[Literal["score", "extract", "generate"]] = Field(default_factory=lambda: ["score", "extract", "generate"])
     prompt_style: Literal["default", "decider"] = "default"
+    # the chat frame the engine wraps public requests in (frames.FRAMES; empty = none): a model that reads right only inside its
+    # chat template names it here, and EngineConfig.frame carries it (SPINF_FRAME=none turns it off)
+    frame: str = ""
     media: list[Literal["image", "audio", "video"]] = Field(default_factory=list)
     image: ImageSpec | None = None
     limits: Limits = Field(default_factory=Limits)
@@ -72,6 +75,11 @@ class Manifest(BaseModel):
             raise ValueError(f"{self.id}: image or video media need an [image] spec")
         if self.quant.default != "auto" and self.quant.default not in self.quant.allowed:
             raise ValueError(f"{self.id}: quant.default {self.quant.default!r} is not in quant.allowed")
+        if self.frame:
+            from spinf_serve import frames
+
+            if self.frame not in frames.FRAMES:
+                raise ValueError(f"{self.id}: frame {self.frame!r} is not one of {', '.join(frames.FRAMES)}")
         return self
 
     @property
@@ -90,6 +98,7 @@ class Manifest(BaseModel):
             "media": bool(self.media),
             "token_budget": self.limits.token_budget,
             "max_tokens": self.limits.max_tokens,
+            "frame": self.frame,
         }
 
 

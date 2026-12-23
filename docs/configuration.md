@@ -8,6 +8,7 @@
 | `spinf/gemma-4-31b-fp8` | Google Gemma 4 31B, FP8 static | one 48 GB GPU (RTX 6000 Ada, L40S, L40, RTX PRO 6000) | text, images, video | score, extract, generate |
 | `spinf/qwen3.8-27b-int4` | Qwen3.8-27B, GPTQ int4 | one 24 GB GPU | text, images, video | score, extract, generate |
 | `spinf/pplx-decider-v1-27b-int4` | Perplexity pplx-decider-v1-27b, GPTQ int4: a decision model with a 255-code readout | one 24 GB GPU | text | score only, with its own prompt protocol and packs |
+| `spinf/qwen4-35b-a3b-int4` (`qwen4-35b-a3b-s`) | Qwen4-35B-A3B (MoE), GPTQ int4 experts, int8 dense projections | one 24 GB GPU ([docs/QWEN4.md](QWEN4.md)) | text | score only; the engine wraps every request in the model's chat frame (`--frame`) |
 
 Each model is a checkpoint we quantized and calibrated, published under `spinf/` on the Hugging Face Hub with its
 recipe and model card; the quantization parameters travel with the weights. The engine's `manifests/` directory pins
@@ -91,6 +92,7 @@ Three groups:
 | | `SPINF_PACKS_CACHE` | `~/.cache/spinf-serve/packs` | where GitHub pack sources are fetched to |
 | | `GITHUB_TOKEN` | | for pack sources in private GitHub repositories |
 | `--stack-options` | `SPINF_STACK_OPTIONS` | | research knobs of the model family as `key=value,key=value` (the Qwen stack's `QwenOptions`; none for Gemma); empty is the production configuration |
+| `--frame` | `SPINF_FRAME` | the manifest's | the chat frame public requests are wrapped in: `qwen4` (the content as the user turn, each template's cue line opening the assistant's reply; [QWEN4.md §13](QWEN4.md)), `none` for a client that frames its own prompts. Raw prompts (trusted callers, parity) are never framed |
 | | `HF_TOKEN` | | a Hugging Face token: optional (the spinf model repositories are public); raises the Hub's download rate limits, needed for a private copy of your own |
 
 **Features**
