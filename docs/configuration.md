@@ -8,7 +8,7 @@
 | `spinf/gemma-4-31b-fp8` | Google Gemma 4 31B, FP8 static | one 48 GB GPU (RTX 6000 Ada, L40S, L40, RTX PRO 6000) | text, images, video | score, extract, generate |
 | `spinf/qwen3.8-27b-int4` | Qwen3.8-27B, GPTQ int4 | one 24 GB GPU | text, images, video | score, extract, generate |
 | `spinf/pplx-decider-v1-27b-int4` | Perplexity pplx-decider-v1-27b, GPTQ int4: a decision model with a 255-code readout | one 24 GB GPU | text | score only, with its own prompt protocol and packs |
-| `spinf/qwen4-35b-a3b-int4` (`qwen4-35b-a3b-s`) | Qwen4-35B-A3B (MoE), GPTQ int4 experts, int8 dense projections | one 24 GB GPU ([docs/QWEN4.md](QWEN4.md)) | text | score only; the engine wraps every request in the model's chat frame (`--frame`) |
+| `spinf/qwen4-35b-a3b-int4` (`qwen4-35b-a3b-s`) | Qwen4-35B-A3B (MoE), GPTQ int4 experts, int8 dense projections | one 24 GB GPU ([docs/QWEN4.md](QWEN4.md)) | text | score, extract, generate (from 0.1.8, [QWEN4.md §14](QWEN4.md)); the engine wraps every request in the model's chat frame (`--frame`) |
 
 Each model is a checkpoint we quantized and calibrated, published under `spinf/` on the Hugging Face Hub with its
 recipe and model card; the quantization parameters travel with the weights. The engine's `manifests/` directory pins

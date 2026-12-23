@@ -9,8 +9,8 @@ plan: §6 shows why no bf16 implementation can do better and what the gate has t
 computes 21.8k packed tokens/s through the server on the decider100 job list after the third kernel round (§12; 18.8k after
 the second, §11; 1.5x vLLM's pure-compute rate, 1.8-2.0x vLLM in wall time on the same list, short of the 23k computed
 tokens/s aimed at), bit-identical across batch compositions, and equal to the slow path on the eleven task-level sets within
-the model's own noise (§10.5, §12.5).** Extraction decoding, images and CUDA graphs are not
-written; the manifest
+the model's own noise (§10.5, §12.5). Extraction and generation decode through the scoring pass's own kernels, bit-identical
+to it (§14, 0.1.8).** Images and video are not written; the manifest
 `spinf/qwen4-35b-a3b-int4` stays `planned` without a pinned revision. The code is `models/qwen4moe/` (`config.py`,
 `weights.py`, `hc.py`, `ple.py`, `moe.py`, `indexer.py` on the host; `model.py` the GPU model; `qwen4.py` the Stack); the tests
 `tests/test_qwen4_*.py` (`test_qwen4_gpu.py` opt-in, on the checkpoint); the measurement script `scripts/qwen4_score.py`.
@@ -235,11 +235,11 @@ floor itself and that the path is batch-invariant, which is the property the eng
 
 ## 8. Not implemented
 
-Extraction decoding (`capture` raises; `Stack.extraction` is False), images and video, CUDA graphs (the fast path's per-layer
-launch overhead is the next speed item after the expert kernel), the `dense_cache` knob on the fast path (slow path only: +1.4
-GB; the fast path never dequantizes), the quality gate of the plan in its task-level form beyond the four sets of §10.5, and the
-empty-floor reading for the engine in the lab harness (§10.5: a lab-side change). The manifest stays `planned`; the checkpoint is
-not published. Also pending: a page-cache warm of the n-gram shards at engine start (§10.4).
+Images and video, CUDA graphs around the scoring pass (the fast path's per-layer launch overhead; the decoding step has them,
+§14), the `dense_cache` knob on the fast path (slow path only: +1.4 GB; the fast path never dequantizes), the quality gate of the
+plan in its task-level form beyond the four sets of §10.5, and the empty-floor reading for the engine in the lab harness (§10.5:
+a lab-side change). The manifest stays `planned`; the checkpoint is not published. Also pending: a page-cache warm of the n-gram
+shards at engine start (§10.4). Extraction decoding was here until 0.1.8 (§14).
 
 ## 9. Where the slow path spends its time (the profile before the fast path)
 
@@ -649,8 +649,8 @@ The target is 5 % away and the bit-identical pool is spent (12.3). The expert ke
 the dense GEMM's TOPS, issue-bound on the fp32 group scaling and the gathered-row addressing; folding the activation scale into
 a per-token scale was +15 % on the kernel (a numerics change the gate was not asked about) and a Hopper-style wgmma / TMA
 path is not available on this card. The GDN recurrence (6 %) would take the chunked kernel on middle-length segments (a
-numerics change). `moe_y_int8` is in the tree for +2 % if a later gate run reads its jevbench differently. Extraction decoding,
-images and CUDA graphs are where §8 left them.
+numerics change). `moe_y_int8` is in the tree for +2 % if a later gate run reads its jevbench differently. Extraction decoding
+came in 0.1.8 (§14); images and CUDA graphs around the pass are where §8 left them.
 
 ## 13. The chat frame is the engine's (0.1.7)
 
@@ -675,3 +675,74 @@ no hosted-API client can be expected to do. From 0.1.7 the engine applies the fr
 `SPINF_FRAME=none` (or `--frame none`) turns it off for a client that frames its own prompts (the lab's harness, say): a
 client-framed prompt sent to a framing engine would be framed twice. The model also answers to the hosted name `qwen4-35b-a3b-s`
 (manifest alias) from 0.1.7.
+
+## 14. Extraction and generation (0.1.8)
+
+The `{*}` `{n}` `{$}` slots and `generate` run on Qwen4 from 0.1.8 (`qwen4_decode.py`; the manifest's `capabilities` lists
+`extract` and `generate`). The engine's extraction design (docs/EXTRACTION.md) is unchanged: the templates are branches of the
+scoring trees, the pass captures what the decoder needs at each template's end, and the slots of a call are decoded together in
+chunks, BEAM live sequences per searched slot. What the Qwen4 decoder had to solve is the model: three kinds of layer state
+(the GDN recurrence, the PLE's n-gram context, the indexer's key selection), a router in every layer that reads bf16 logits, and
+the engine's promise that a generated token's log-probs are the ones the scoring pass would give the same text.
+
+### 14.1 What the pass captures
+
+`Stack.capture()` wraps the forward of a stream with extraction branches: per recurrent layer the state after each prefix (the
+branch's segment ends at the kept position: a kept position closes its recurrent segment in `tree_plan`, so the state is the
+prefix's, not the template's), the templates' q / k / v / gate / beta rows and their last four pre-conv rows; the PLE layer's
+last nine conv inputs and the two n-gram ids before each template end; per attention layer K and V (the whole stream, sliced per
+prefix and template by the decoder) and the raw indexer keys. The row caches are the decoder's: a template's rows are copied
+once, each slot's generated rows are its own, sized by its prompt's `max_tokens`.
+
+### 14.2 The step
+
+A step runs every slot of the chunk through the 40 layers as one batch of rows, with the pass's kernels row for row: the
+`gdn_kernels` conv / gates / post-norm, the int8 projections (`i8gemm`, `rowgemm.linear` for the small ones), `moe.forward_fast`,
+the hyper-connection norm kernels. A recurrent layer re-runs the recurrence from the prefix state over the slot's rows (template
++ generated so far: the chunked kernel over one segment per slot, the same numbers as the pass's segments); the PLE layer takes
+the slot's n-gram ids from its own path. The attention is the part that cannot be "the same kernel on a row": the pass's
+`flex_attention` over a packed stream rounds its online softmax in the order it visits key blocks, and a plain fp32 matmul
+attention differs from it by ~5e-3 relative. That is enough to flip an expert: the routers read bf16 logits a 1/32 step apart,
+a 0.03-logit gap chose expert 92 over 115 in one layer, and the generated distribution drifted up to 0.4 nat from the pass's
+over 40 layers (teacher-forcing test, full model). So the decoder lays the chunk's K / V out as the packer would: each group's
+full prefix blocks first, then one 128-aligned region per slot holding the prefix tail, the template and the generated keys at
+the offsets the pass gave them; the queries of a group's slots share one 128-row query block whose mask lists the group's prefix
+blocks and the slots' region blocks, all as partial blocks (the pass's last block of a job is all-partial too: it holds the pads),
+visited in the same order. The kernel then produces the pass's bits: a slot whose visible length reaches a block multiple needs
+a block of its own for that step (the pass would have given it full blocks, which the kernel visits after the partial ones);
+those steps run eagerly. Past the indexer's dense limit (2,051 tokens) the selection is recomputed per step from the pooled
+groups (the prefix's pooled keys once, the tail's per step) and written into the mask's table, the same groups as the pass's
+`qwen4.plan` (checked at 2,048 and 2,100 tokens: the step that crosses the limit and the steps after it).
+
+The step is captured in a CUDA graph once per chunk and replayed (`Qwen4Options.decode_graphs`, on): about 1,500 launches a
+step, and the Python of a step took as long as its kernels (81 ms at 60 slots on 3,000-token prefixes; 64 ms replayed). The
+mask's tables live in fixed tensors rewritten when a slot's token enters another region block; the selection runs for every slot
+once any slot of the chunk can pass the limit (a dense slot's row is never read).
+
+### 14.3 What it proves
+
+`tests/test_qwen4_decode_gpu.py` (opt-in, on the checkpoint, 4 layers): greedy generation reproduces the scoring pass's
+log-probs of the same text within 1e-4 at prefixes of 30, 251 (the own-block step), 2,048 and 2,100 tokens, and three jobs
+decoded together with different `max_tokens` generate what each generates alone. On the full model the teacher-forced steps
+agree to 1e-5 at 30 and 3,000 tokens (the attention's fp32 accumulation order inside a block is the only difference left, and it
+does not reach the routers). The scoring pass itself is untouched: `spinf-serve parity` against the 0.1.6 reference
+(`fixtures/wikinews_20261024.spinf-qwen4-35b-a3b-int4.r3.json.gz`) reproduces bit for bit on this branch (lp_exact_share 1.0 on both passes, 1,344 cells, fresh compile caches).
+
+### 14.4 Speed (RTX 4090, `token_budget 8192`, graphs on)
+
+A news-extraction load, 5 slots per input (two numbers, two short texts, one generated sentence of 24 tokens):
+
+| prefixes | inputs | wall | decode steps | peak memory |
+|---|---|---|---|---|
+| 1,500 tokens | 24 | 10.9 s | 125 (5 chunks of 5 groups, 25 steps each) | 20.8 GiB |
+| 3,000 tokens | 16 | 11.1 s | 100 | 21.9 GiB |
+
+A step costs 47 ms at 60 slots and 60 ms at 150 on 1,500-token prefixes (80 ms at 150 slots on 3,000): the experts' weights
+are read once per step whatever the row count (~13 GB of int4 experts touched at 60 rows x 8 experts per layer: about 20 ms of
+the step), the attention kernel takes ~14 ms (its time is the visited blocks' mask evaluation, not the arithmetic: fewer slots
+per query block measured slower), the indexer's selection ~5 ms past the limit, the rest the dense projections, the recurrence
+and the lm head. The decode budgets (`model.py`: groups held 3 GiB, a chunk 3.5 GiB, both estimated as the decoder allocates
+them, ~15 % over) let a chunk hold 5 groups of 5 prompts at 1,500 tokens. The same 24 inputs took 16.6 s with the per-chunk
+row caches padded to the longest prompt and 2 groups per chunk. What remains: the BEAM slots a `generate` slot does not use
+are computed anyway (as on the other stacks), the mask evaluation could read fewer tables, and the lm head runs in bf16 over the
+live rows only (1.3 ms).
