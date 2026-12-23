@@ -43,6 +43,9 @@ How the engine works and the measurements behind its design, for people evaluati
   how much the question template moves a score.
 - [The Qwen stack](QWEN.md): a 27B hybrid model (Gated DeltaNet + attention, int4 weights) on one 24 GB card: the tree plan, int8
   tensor cores with the outlier split, images, extraction, memory bounds.
+- [The Qwen4 MoE stack](QWEN4.md): the port of Qwen4-35B-A3B (experts, hyper-connections, n-gram embedding, indexed attention):
+  the whole model on one 24 GB card through a batch-invariant fast path (a grouped W4A8 expert kernel, block-scaled int8 GEMMs),
+  options scoring only; why log-prob parity with vLLM stops at a nat for this model and the task-level gate used instead.
 - [Extraction](EXTRACTION.md): slots decoded from the same read as the questions: the search, the batched decoder, what a slot costs,
   video frames against text.
 

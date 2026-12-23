@@ -26,11 +26,19 @@ class Stack:
     # recurrent + attention layers (Qwen): a TreePlan per batch on the host, extraction prompts read through the packed path
     hybrid = False
     bidirectional_images = True  # an image's tokens attend to each other both ways in the packed mask; False: causal, as text
+    extraction = True  # the stack captures K/V and decodes extraction slots (capture / decoder); False: options only
 
     @staticmethod
     def detect(model_dir: str) -> bool:
         """whether the checkpoint in model_dir is this family's (its config.json model_type)"""
         raise NotImplementedError
+
+    def tokenizer(self, model_dir: str):
+        """the checkpoint's tokenizer (AutoTokenizer by default; a family whose checkpoint ships a remote-code tokenizer loads the
+        compatible fast tokenizer instead)"""
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(model_dir)
 
     def build(self, cfg, model_dir: str, device):
         """-> (model, text config); model._quant, model._lm_weight or model._readout, model._media, model._scale_table set"""

@@ -1,0 +1,414 @@
+# The Qwen4 MoE stack: Qwen4-35B-A3B on one 24 GB card (in progress)
+
+This document records the port of Qwen4-35B-A3B, a mixture-of-experts model, to spinf-serve. **Status: the whole model runs on
+one 24 GB card through two batch-invariant paths: the slow reference path (§4: plain bf16 GEMMs in fixed row chunks, experts
+dequantized per hit, 2,400 tokens/s) and the fast path (§10: a grouped W4A8 Triton kernel for the experts, block-scaled int8
+GEMMs for the dense projections, the elementwise work compiled). The log-probs agree with vLLM's only to the precision the model
+itself allows (mean |Δ log-prob| 0.83, 85 % of argmax decisions on the slow path), which is far from the 0.1 / 99 % gate of the
+plan: §6 shows why no bf16 implementation can do better and what the gate has to become (task-level, §10.5). The fast path
+computes 17.1k packed tokens/s through the server on the decider100 job list (1.2x vLLM's pure-compute rate, 1.4-1.8x vLLM in wall
+time on the same list, short of the 23k computed tokens/s aimed at), bit-identical across batch compositions, and equal to the
+slow path on four task-level sets within the model's own noise (§10.5).** Extraction decoding, images and CUDA graphs are not
+written; the manifest
+`spinf/qwen4-35b-a3b-int4` stays `planned` without a pinned revision. The code is `models/qwen4moe/` (`config.py`,
+`weights.py`, `hc.py`, `ple.py`, `moe.py`, `indexer.py` on the host; `model.py` the GPU model; `qwen4.py` the Stack); the tests
+`tests/test_qwen4_*.py` (`test_qwen4_gpu.py` opt-in, on the checkpoint); the measurement script `scripts/qwen4_score.py`.
+
+References: the Qwen4-Exp transformers port (`modeling_qwen4_exp.py`, `configuration_qwen4_exp.py`) and vLLM's `qwen4_exp`
+model (its PLE table loader), both Apache-2.0, read for the semantics; the code here is our own implementation of the same math.
+The numbers in this document were measured in December 2026 on an RTX 4090 (torch 2.14, triton 3.8) with our int4 / int8 / fp8
+checkpoint; the vLLM reference log-probs come from vLLM serving the same checkpoint, with the same chat frame, one option at a
+time.
+
+## 1. The architecture
+
+40 layers in a 3 + 1 pattern: three **Gated DeltaNet** layers (`linear_attention`: 16 key heads x 128, 32 value heads x 128,
+a 4-tap causal conv, the same state shape as Qwen3.5's, so `models/qwen35/gdn.py` applies) then one **indexed attention** layer
+(`indexed_attention`, written `full_attention` in some configs: 16 query heads with a **sigmoid** output gate, 2 KV heads,
+head_dim 256, rope on the first 64 dims, theta 1e7). Hidden 2048, vocabulary 248,320, untied lm head, bf16 everywhere that is
+not quantized. A vision tower and an MTP head sit in the checkpoint and are ignored.
+
+Differences from the Qwen3.5 stack that the port has to carry:
+
+- **Every layer's MLP is a MoE**: a softmax router over 256 experts, top-8 renormalised (`norm_topk_prob`), experts of
+  intermediate size 512 (gate / up / down), plus one shared expert (intermediate 512) gated by `sigmoid(x w)`. `moe.py`.
+- **Hyper-connections**: the residual is 4 streams of 2048 (`[T, 8192]`, the embedding repeated 4 times at the start). Before each
+  block a `GatedResidual` norms every stream (RMS per stream, `(1 + w)`), computes a per-stream-and-channel mix weight through a
+  rank-256 bottleneck (`sigmoid(up(silu(down(normed) / 4)))`) and gives the block the mean over streams of `mix x normed`; after the
+  block the output is injected into each stream with weight `2 sigmoid(inject(normed) / 4)`. The final `hyper_connection_mixer`
+  (no injection) replaces the final norm. There is no `model.norm.weight` in the checkpoint. `hc.py`.
+- **The GDN output gate is a sigmoid** (`output_gate_type: sigmoid`), where Qwen3.5 uses silu: `norm(o) x sigmoid(z)`. The
+  qwen35 `GatedDeltaNet.forward` (and its fused `split_gdn_in` epilogue) cannot be reused as is.
+- **PLE, a per-layer n-gram embedding**, ahead of layer 1 (`ple_layer_ids: [2]`, one-indexed). Each token hashes its bigram and
+  trigram along its path into 8 heads each (16 table rows of 128 = a 2048-wide embedding), with int64 wraparound multiplies,
+  XOR, mod a prime per head; the context resets at EOS (248044) and a path shorter than the n-gram reads EOS. The rows gate a
+  value into every residual stream (signed-square-root gate), then a depthwise conv of kernel 4 and dilation 3 along the path
+  (taps at distances 9, 6, 3, 0) is added. `ple.py`.
+- **The indexer** of the attention layers selects which keys a query attends to: the keys a query may see are grouped in
+  blocks of 4 consecutive visible tokens, each block's raw indexer keys averaged in fp32, RMS-normed and rotated at the block's
+  first position; the query's 4 indexer heads (normed, rotated at the query's position) score every block as
+  `sum over heads of relu(q . k) / sqrt(128)`; the top 512 blocks plus the incomplete tail are selected. With at most
+  2051 visible tokens everything is selected: dense attention. `indexer.py`.
+
+## 2. The checkpoint and its quantization
+
+`spinf/qwen4-35b-a3b-int4` (not yet uploaded): our GPTQ copy of `Qwen/Qwen4-35B-A3B`, gptqmodel 7.15, `checkpoint_format gptq`
+(v1), symmetric, no act-order, 125,017 tensors, 44.9 GB.
+
+| tensors | format | layout as stored | as the engine keeps it |
+|---|---|---|---|
+| routed experts (40 x 256 x gate / up / down) | int4, group 64 | `qweight` int32 `[in/8, out]`, `scales` fp16 `[in/64, out]`, `qzeros` all `0x77777777`, `g_idx = in // 64` | per layer `[256, 1024, 1024]` uint8 nibbles (gate rows then up) + `[256, 1024, 32]` fp16; down `[256, 2048, 256]` + `[256, 2048, 8]` |
+| GDN `in_proj_qkv` / `in_proj_z` / `out_proj`, attention `q/k/v/o_proj`, shared expert gate / up / down | int8, group 128 (the `dynamic` rule) | `qweight` int32 `[in/4, out]`, `scales` fp16 `[in/128, out]`, `qzeros` all `0x7F7F7F7F` | `[out, in]` int8 (stored value minus 128) + `[out, in/128]` fp16 |
+| PLE table | fp8 e4m3, one fp32 global scale (0.005126953125) | 128 shards `ngram_embedding.shard_i.weight` of 1,250,028 x 128 in 11 files (`model-ngram-fp8-*`) | memory-mapped; rows gathered per token, `fp8 x scale` in fp32 then bf16 (exact: both factors fit bf16) |
+| everything else (embeddings, lm head, norms, router, hyper-connections, PLE projections, indexer, GDN a/b/conv) | bf16 | | |
+
+Facts read from the tensors (`tests/test_qwen4_checkpoint.py`, layers 0, 1, 3): the int8 quantizer uses the full range, about
+0.2 % of the stored int8 values are -128 (so the dequantization is `s (q - 128)` over `[-128, 127]`, not `[-127, 127]`); the
+int4 nibbles are centred on 8 with the top level 15 twice as frequent as level 1 (the `[-8, 7]` grid clips at +7); dequantized
+weights have an rms of 0.017-0.028 and a largest value of 3.4 (`in_proj_qkv`), 1.6 (`out_proj`), below 1.0 for the experts.
+The PLE constants stored in the checkpoint (`layer_multipliers` = 23703573157769, 20109073645365, 8052911324071; the 16 head
+primes 10,000,019 ... 10,000,339) equal our derivation from the config (seed 1234, splitmix64, the primes after 9,999,999); the
+table has 160,003,086 live rows padded to 160,003,584 (a multiple of 512), i.e. 128 shards of 1,250,028.
+
+On-card budget, measured (§4): the 40 layers and the lm head take **18.93 GiB** (experts as packed nibbles + fp16 scales, the int8
+dense projections as int8 + scales, dequantized per call, everything else bf16); the peak with `token_budget 8192` is 20.97 GiB.
+The PLE table (20 GB in fp8) stays on the host, memory-mapped; the embedding table (1 GB bf16) too.
+
+## 3. What is implemented (CPU, tested)
+
+- `config.py`: `Qwen4Config` from `config.json` (`text_config`; `full_attention` normalised to `indexed_attention`) and
+  `QuantLayout` from `quantization_config` (the dense rule parsed from the `dynamic` entry). `is_qwen4` detects
+  `model_type qwen4_moe / qwen4_moe_text`; the family `qwen4moe` is registered; manifest format `gptq-int4-g64-int8-g128`.
+- `weights.py`: `unpack_gptq` (checked against a literal packing for 4 and 8 bits), the `qzeros` and `g_idx` checks, `dequant`
+  (fp32 product, one bf16 rounding, as the Qwen3.5 stack), the engine's nibble layout, `Checkpoint.expert / stack_experts / int8`,
+  `PLETable` (mmap per shard file, `gather(ids)` for any id order, bounds-checked). On the real checkpoint: stacking the 256
+  experts of a layer takes 1.7 s on the CPU; 4,096 random table rows gather in 11 ms cold / 2 ms warm, the 32,000 rows of 2,000
+  tokens in 38 ms; rows have rms 0.246 and no zero rows among the samples; the gathered rows equal a direct `safetensors` read
+  of the shard tensors times the scale.
+- `ple.py`: `NGramHash.ids` (numpy, path predecessors or a plain sequence) equals a literal transcription of the reference
+  (`_shift_right_ignore_eos` + XOR + remainder) on random sequences with EOS tokens, including the largest ids where the
+  multiply wraps; along a packed tree each branch hashes as prefix + branch; `conv_taps` for the dilated conv along the path;
+  `ple_forward` equals a transcription of `Qwen4ExpTextPLELayer` (fp32 exact; bf16 within 3 % of the max: the conv here
+  accumulates in fp32, the reference in bf16).
+- `hc.py`: `gated_residual` / `inject` bit-identical to a transcription of `Qwen4ExpTextGatedResidual` in fp32 and bf16.
+- `moe.py`: `route` matches the reference softmax -> top-k -> renormalise -> dtype on random logits; ties resolved by a stable
+  sort (lower expert first; the reference's `torch.topk` leaves ties unspecified); `moe_forward` matches the reference loop to
+  1e-4 in fp32 (fixed slot-order sum vs the reference's `index_add_` in expert order).
+- `indexer.py`: `selection` reproduces the reference loop's selected set on a 41-token causal example (budget 12, a hidden
+  token) for every query without a score tie, and the same selected scores where blocks tie; the dense fallback below the
+  limit; block pooling, tail and rope conventions.
+
+## 4. The GPU path (`model.py`, `qwen4.py`): what runs, and how fast
+
+This section describes the slow reference path (`Qwen4Options.mode bf16`); the fast path, the default, replaces its kernels and
+is described in §10. Loading, the Scorer's driving, the GDN / attention / indexer semantics and the invariance argument are shared.
+
+`Qwen4MoeStack.build` loads the checkpoint onto the card layer by layer (`build_model`; 68 s cold, 37 s when the files are in the
+page cache; 2 layers in 3.5 s for the tests) and the Scorer drives it like the Qwen3.5 stack: the same packer, the same tree mask,
+the same lm head on the fixed-rows path, the same `tree_plan` for the recurrent layers. What is specific:
+
+- **Every GEMM runs in fixed row chunks** (`fixed_rows_linear`, `Qwen4Options.gemm_rows` 1024; the experts' GEMMs `moe_rows` 128):
+  cuBLAS picks its kernel by the shape, so a row's result does not depend on how many rows the batch has or where the row sits.
+  The int8 dense projections are dequantized to bf16 per call (`s (q - 128)` in fp32, one rounding; `dense_cache` keeps them,
+  +1.4 GB); the experts' nibbles per hit expert (`Experts._dq`).
+- **GDN** (`GatedDeltaNet`): q / k / v and z projections (int8), b and a (bf16, one GEMM), the 4-tap conv as tap-by-tap gathers
+  along the path (`plan.conv`) in fp32, `beta = sigmoid(b)` in bf16, the decay in fp32, l2-normalised q / k, the qwen35 kernels
+  (`gdn.chunked` for long segments, `gdn.recurrent` for the branches, states handed down the tree by index), the norm, and the
+  **sigmoid** output gate. Against a naive fp32 recurrence the recurrent kernel is exact to 1e-5 (relative), the chunked one to
+  4e-3.
+- **Indexed attention** (`IndexedAttention`): q with its sigmoid gate from one projection, q / k norms, rope on 64 dims, flex
+  attention over the tree mask with the compact rows scattered into the stream layout (`tree_attention`). A query that sees more
+  than 2051 tokens attends to the indexer's selection: `qwen4.leaf_paths` finds the leaf paths past the limit on the host,
+  `IndexedAttention.selection_mask` scores the 4-token groups on the card per path (fp32 pooled keys, RMS norm, rope at the
+  group's first position, relu'd head sum / sqrt(128), top 512 by a stable sort, plus the incomplete tail) into an `[N, N]` bool
+  table, and flex runs with the mask_mod `tree & (dense[q] | table[q, k])`. On a 2,607-token path the table equals the host
+  reference (`indexer.selection`, §3) for every checked query. **The mask_mod is the same for every batch** (dense batches set
+  every `dense` flag; `dense_mask`): a different mask_mod compiles another flex kernel, and the two round differently (§7).
+- **MoE** (`MoE`): the router in bf16 (`moe.route`, stable ties), the rows sorted by expert, each hit expert's gate-up and down
+  GEMMs on its rows (`silu(gate) x up` in bf16 as the reference), the 8 contributions of a row summed in fp32 by `index_add_` in
+  ascending expert order (one expert at a time: no atomics on the same row), plus `sigmoid(x w) x` the int8 shared expert.
+  `Qwen4Options.router_fp32` computes the router logits in fp32 instead (a research knob, §6).
+- **PLE** at layer 1: the n-gram ids and the table rows are produced on the host in the Scorer's producer thread (`plan`:
+  `NGramHash.ids` along the compact-row predecessors, `PLETable.gather`, the dilated conv taps), staged through pinned buffers
+  (`stage`), and the gate and conv run on the card (`ple.ple_forward`, the conv tap by tap in fp32).
+- **Hyper-connections** (`hc.gated_residual` / `inject`) with the fixed-row GEMMs; the final mixer replaces the final norm; the
+  embedding is repeated over the 4 streams on the card.
+- The tokenizer is the checkpoint's `tokenizer-compat/tokenizer.json` through `PreTrainedTokenizerFast` (`Stack.tokenizer`; no
+  remote code), EOS `<|im_end|>` (248046) for the engine, no BOS. It carries the same vocabulary and added tokens as the root
+  `tokenizer.json` (the merges are stored in another format): every one of the 220 parity prompts tokenizes identically with both.
+- `Stack.extraction = False`: the service refuses extraction slots and skips the extraction warmup (`Scorer.extraction`); a
+  request with questions only is served. `capture` raises `NotImplementedError`; `Layer.compile` is a no-op (the expert loop and
+  the per-path indexer would graph-break everywhere).
+
+Measured on the parity fixture (220 views, 87,058 packed tokens, `token_budget 8192`): GPU busy 36-43 s, i.e. **2,040-2,390
+tokens/s**; wall 36-42 s warm, 100 s on the first run (page cache and the flex compile); peak memory 20.97 GiB. For comparison the
+dense Qwen3.5 stack reads 15,200 tokens/s on the same card and vLLM reads this model at 24-27k: the slow path is a correctness
+reference, not the serving path (§8).
+
+## 5. Batch invariance: measured, and the two bugs on the way
+
+`scripts/qwen4_score.py invariance` scores views alone, packed, and packed in reverse order, and compares the reads bitwise.
+24 views spread over the fixture (56 to 2,229 prompt tokens, four of them past the indexer's dense limit): **156 / 156 reads
+bit-identical**. `tests/test_qwen4_gpu.py` repeats this on the first four layers (the first attention layer included) with a
+2,400-word prompt in the batch, in seconds.
+
+The first version was not invariant for any job packed with a long one, and the diagnosis is worth keeping:
+
+1. `selection_mod` closes over the selection buffers it was traced with, and the buffers were grown on demand: a short batch
+   followed by a longer one left the cached mask_mod reading a freed buffer inside the flex kernel (wrong scores, once an illegal
+   memory access). The buffers are now allocated once for the engine's longest stream (`build_model`), and a reallocation drops
+   the cached mask_mods.
+2. The sparse batch's `BlockMask` listed every block of the tree as partial, where the Scorer's tree mask keeps a full / partial
+   split: flex accumulates full blocks and partial blocks in two loops, so the same job's attention summed in another order when
+   its batch held a long path. Rounding-level at layer 3 (17 of 161 rows differing by one bf16 ulp), 2-4 nats at the output
+   (§6). `plan` now keeps the tree's split for every query block without a query past the limit, and `dense_mask` gives dense
+   batches the same mask_mod and tables as sparse ones.
+
+## 6. Parity against vLLM, and what it can mean for this model
+
+`scripts/qwen4_score.py parity FIXTURE` scores a fixture of views (`set`, `prompt`, `options`, `lp` = the reference log-prob per
+option) and reports, per set and overall, the Pearson correlation, the mean and largest |Δ log-prob| and the argmax agreement.
+The fixture: 220 views from four public sets (winogrande 70, circa 60, fpb 50, contractnli 40, several prompt variants each,
+57 to 2,772 prompt tokens) in the chat frame (`Reasoning effort is set to off.` system turn, the body as the user turn, an
+empty `<think></think>` block before the cue), the options scored as single next tokens; the reference is vLLM serving the
+same checkpoint with a floor prompt per option.
+
+| set | views | options | corr | mean &#124;Δ&#124; | max &#124;Δ&#124; | argmax agreement |
+|---|---|---|---|---|---|---|
+| winogrande | 70 | 140 | 0.974 | 0.72 | 3.9 | 61 / 70 |
+| circa | 60 | 300 | 0.979 | 0.85 | 4.0 | 51 / 60 |
+| fpb | 50 | 150 | 0.932 | 0.81 | 3.7 | 39 / 50 |
+| contractnli | 40 | 120 | 0.943 | 0.92 | 4.3 | 37 / 40 |
+| **all** | 220 | 710 | **0.972** | **0.83** | 4.3 | **188 / 220 (85 %)** |
+
+The plan's gate (mean |Δ| well under 0.1, argmax above 99 %) is not met, and the layer-by-layer diagnosis says it cannot be met
+by any bf16 implementation of this checkpoint, ours or another:
+
+- **Our own path disagrees with itself as much as with vLLM.** The same code with other GEMM chunk sizes (`gemm_rows 512,
+  moe_rows 64`: the same math, other cuBLAS kernels) gives mean |Δ| 0.88 against the default and 196 / 220 argmax agreement
+  (corr 0.965); the fp32 router changes 26 views' argmax and moves the mean |Δ| against vLLM to 0.90; the attention kernel change
+  of §5 moved it from 0.88 to 0.83. Rounding-level changes anywhere move the log-probs by about a nat.
+- **A plain transcription of the reference, run on the same weights, shows the same spread.** A sequential pure-torch forward
+  (`F.linear`, `conv1d`, a token-by-token delta-rule recurrence, eager attention, the reference MoE loop) run in bf16 differs
+  from the same transcription run in fp32 by mean |Δ| 0.85 over 12 short views (24 options); against vLLM the bf16 transcription
+  reads 0.99, the fp32 one 1.30, the packed path 1.10. The hidden states of the bf16 and fp32 runs differ by 1.7 % (relative
+  Frobenius norm) after layer 0, 9-10 % after layer 19, 17-29 % after layer 39.
+- **The cause is the router.** Top-8 of 256 experts with a softmax over bf16 logits: on 2,352 tokens of 40 prompts at layer 0
+  the gap between the 8th and the 9th logit has median 0.016 (10th percentile 0.003) on logits of magnitude ~4.7, so **52 % of
+  the tokens have a gap below one bf16 ulp of the logit, and 28 % of them change their expert set between bf16 and fp32
+  logits**. Each flip replaces an eighth of a token's MLP output; 40 layers compound it (the packed path and the bf16
+  transcription of the same weights differ by 1.5 % after layer 0 and 18 % after layer 39 on a 56-token prompt). The reference
+  does exactly this (`F.linear` in bf16, `torch.topk`), so its own numbers are one draw from the same distribution.
+- The components themselves agree with the transcription to rounding: hyper-connection GEMMs 1e-3, GDN block 3e-3, attention
+  block 4e-3, flex vs eager attention 1.4e-3, the MoE block 1.3 % (the routing flips), the conv taps and the recurrent kernel
+  exactly. The tokenization is identical to the root tokenizer's on every prompt. The checkpoint's PLE constants equal the
+  derivation from the config; the model answers sensibly (" Paris" -0.6 against " London" -12.4 for the capital of France).
+
+What this means for the plan: a log-prob parity gate against another engine measures the kernel lottery, not the port. The
+gate for this model has to be task-level (the accuracy of the decision sets, where the lab's own measurement of vLLM on this
+checkpoint is the reference: 77.0 in the chat frame on the 11-set benchmark) or a reference run in fp32 of the same weights with
+the tolerance set by the noise floor above (about 1 nat, 90 % argmax). Neither was run here. What *is* established is the
+floor itself and that the path is batch-invariant, which is the property the engine's results rest on.
+
+## 7. Findings to carry into the fast path
+
+1. **Indexer ties are common, not a corner case.** Scores are relu'd sums, so every block with no positive head dot scores
+   exactly 0; with more than 512 blocks the choice among tied zero-score blocks is whatever `torch.topk` (CPU or CUDA) or vLLM's
+   kernel does. Exact agreement with a reference on the selected set is therefore undefined beyond the dense limit; we take the
+   stable rule (earlier block first) and compare the selected *scores*, not the indices. Most spinf prompts (under 2051 tokens
+   per path) are dense and unaffected.
+2. **The query's own token is not always selected**: with a visible count that is a multiple of 4 its block competes like any
+   other (reference semantics, kept).
+3. **The GDN gate is a sigmoid** (see §1); the fused epilogues of the Qwen3.5 stack assume silu.
+4. **Int8 dense values reach -128**; a kernel that assumes `[-127, 127]` (as a symmetric per-channel re-quantizer would) must
+   not be reused blindly.
+5. **The PLE table's row dtype and scale are exact in bf16**, so `fp8 x scale` can be done in any precision with one rounding.
+6. **The MoE combine order**: the reference accumulates in bf16 with `index_add_` in expert order; a fixed slot-order fp32 sum is
+   row-wise and batch-invariant, so it is the one to implement; expect rounding-level differences from transformers, which here
+   are not small at the output (§6).
+7. **One flex kernel per layer type, whatever the batch holds**: a mask_mod that changes with the batch changes the accumulation
+   order (§5). The same holds for any fused kernel whose tiling depends on the batch: the fast path must keep its kernels'
+   per-row arithmetic fixed, as the GEMM chunks do here.
+8. **The router decides at the bf16 precision floor** (§6): a fast path that computes the router logits in another precision
+   or another kernel than the reference is as right as the reference; it only has to be deterministic and batch-invariant.
+
+## 8. Not implemented
+
+Extraction decoding (`capture` raises; `Stack.extraction` is False), images and video, CUDA graphs (the fast path's per-layer
+launch overhead is the next speed item after the expert kernel), the `dense_cache` knob on the fast path (slow path only: +1.4
+GB; the fast path never dequantizes), the quality gate of the plan in its task-level form beyond the four sets of §10.5, and the
+empty-floor reading for the engine in the lab harness (§10.5: a lab-side change). The manifest stays `planned`; the checkpoint is
+not published. Also pending: a page-cache warm of the n-gram shards at engine start (§10.4).
+
+## 9. Where the slow path spends its time (the profile before the fast path)
+
+`torch.profiler` over two packed batches (views 180-184 of the parity fixture: 10,840 tokens of ContractNLI prompts, 2.3-3.3k
+tokens each, `token_budget 8192`), GPU kernel time attributed to `record_function` ranges in `model.py` (`PROFILE`); GPU busy
+6.52 s without the profiler (1,660 tokens/s on these long prompts; 2,400 on the whole fixture), 8.97 s with it (the slow path
+is launch-bound: 500k kernel launches and 118k device copies for two batches, 2.3 GB/s of CPU work).
+
+| part | ms | share | what it is |
+|---|---|---|---|
+| experts: dequant | 2,339 | 33 % | `Experts._dq` per hit expert: 8 elementwise kernels per expert x 2 projections x 256 experts x 40 layers |
+| experts: GEMMs | 1,918 | 27 % | bf16 cuBLAS in 128-row chunks (33,840 calls), M = the expert's rows, 3-25 per chunk on average |
+| experts: combine | 852 | 12 % | `index_add_` per expert + the routing-weight multiply |
+| experts: silu x up | 192 | 3 % | |
+| experts: gather / sort / route | 71 | 1 % | |
+| hyper-connections | 590 | 8 % | group norm, down / up / inject GEMMs, mix, inject (two per layer) |
+| GDN: conv + norms | 417 | 6 % | 4 tap gathers in fp32, silu, l2 norms, beta / decay |
+| GDN: in_proj / out_proj | 184 | 3 % | dequant to bf16 + bf16 GEMMs in 1024-row chunks |
+| GDN: kernels | 74 | 1 % | the qwen35 recurrent / chunked kernels |
+| GDN: gate | 96 | 1 % | norm x sigmoid(z) |
+| attention (all) | 153 | 2 % | projections 48, flex 50, indexer / masks 22, norms + rope 26 |
+| shared expert | 55 | 1 % | |
+| PLE | 29 | 0.4 % | |
+| lm head | 21 | 0.3 % | |
+| **total kernel time** | **6,991** | | 645 us per token; the GPU idles another 2 s between launches |
+
+The routed experts are 77 % of the kernel time and nearly all the launch overhead; the hyper-connections and the GDN's
+elementwise work (14 %) are the next items, memory-bound passes over the `[T, 8192]` residual and the `[T, 8192]` conv input.
+The GEMMs that are not experts (dense projections, HC, shared, router, lm head) are under 6 %.
+
+## 10. The fast path (`Qwen4Options.mode i8`, the default)
+
+The fast path keeps the slow path's semantics (the same routing, the same chat frame, the same tree plan, the same lm head) and
+replaces its kernels. Its principle is the one of §5 and §7: **every kernel's arithmetic for a row is a fixed function of that
+row** (fixed constexpr tiles, integer dots per quantization group, fp32 scaling in a fixed K order, no split-K, no atomics, no
+shape-dependent algorithm choice), so a prompt's log-probs are bit-identical alone, packed with others, or in another order. The
+slow path stays as the reference (`mode=bf16`).
+
+### 10.1 What runs
+
+- **Experts: a grouped W4A8 Triton kernel** (`quant/moe_w4a8.py`). The (token, slot) pairs are sorted by expert and padded per
+  expert to 64-row blocks (`plan`: a stable sort, a bincount, padded offsets and each block's expert, all on the device, no host
+  sync; vLLM's `moe_align_block_size` idea, compiled as one graph). The activations are int8 per token per 128-input block
+  (`i8gemm.quantize`, the block-scaled format of the dense projections), their columns permuted once per layer so that a 64-group's
+  even inputs and odd inputs are contiguous (`permute_cols`): the kernel dots the low nibbles and the high nibbles of the packed
+  uint8 weights separately (two int8 x int8 dots of K = 32 per group, exact int32), scales the two groups of a 128-block by their
+  fp16 weight scales, sums them, multiplies by the activation scale and adds to the fp32 accumulator - the same scaling order for
+  every row and every batch. `gate_up` computes gate and up together and writes `silu(g) x u` as int8 per (pair, 128-block)
+  (`h8`, scales `sh`), in the permuted column order the `down` kernel wants; `down` multiplies by the routing weight and writes
+  bf16 `y [T, 8, H]`; the eight slots are summed in slot order in fp32 and the shared expert added (`fused.moe_out`). Padding rows
+  are masked (never read, never written); no expert's work depends on another's. Tiles: `gate_up` BM 64 x BN 128, 8 warps, 2
+  stages (181 TOPS at 8,192 tokens); `down` BM 64 x BN 128, 4 warps, 3 stages (177 TOPS).
+- **Dense projections: block-scaled int8 GEMM** (`i8gemm.gemm_blk`, `Int8Linear(fast=True)`): the checkpoint's int8 g128 weights
+  are used as they are (`[N, K]` int8 + `[N, K/128]` fp16 scales; `s (q - 128)` is never materialised), the activation int8 per
+  token per 128-block, one exact int32 dot per block, scaled by `s_a x s_w` in fp32 in ascending K order. The GDN's q / k / v and
+  z projections are one GEMM (`Int8Linear.cat`), as are attention's q / k / v and the shared expert's gate / up. Tile
+  (BM 128, BN 64, 3 stages, 4 warps): 313-351 TOPS on the GDN's in_proj against cuBLAS bf16's ~170 TFLOPS.
+- **Hyper-connections: three Triton kernels** (`models/qwen4moe/hc_kernels.py`, `quant/rowgemm.py`). `norm`: one row per
+  program, the four streams' RMS in fp32. `rowgemm.linear`: a bf16 GEMM with fp32 accumulation and one fixed tile (64 x 64 x 64)
+  for the down and inject projections together (`[R + S, S H]`, one GEMM of N = 260), also the router, the GDN's b / a rows and
+  the PLE projections - the fixed-row cuBLAS chunks of the slow path are no longer needed for these. `up_mix`: the up GEMM, its
+  sigmoid and the mean over streams of `sigmoid(up) x normed` in one kernel per (64 rows, 64 hidden columns): the `[T, 8192]` up
+  output is never written. `inject_norm`: the block's output times its injection weights added to the four streams (bf16, as
+  `hc.inject`) and the next GatedResidual's norm of the result in one pass over the row, so each layer reads and writes the
+  `[T, 8192]` residual once per block instead of three times. On random data at 8,192 rows: 1.04 ms per GatedResidual against
+  4.74 ms eager (the up / mix rounding differs from the bf16 reference at the 1e-2 level, max |d| 0.008 on values ~0.2).
+- **Elementwise work compiled** (`models/qwen4moe/fused.py`, `Fused`): the GDN's conv taps (masked gathers along the path in
+  fp32), silu, l2 norms, beta / decay, the output norm x sigmoid gate; attention's norms, rope and gate; the GLU; the MoE output;
+  the PLE gate and conv - each `torch.compile(fn, dynamic=True, options=compile_options(cfg))`, i.e. inductor's deterministic
+  reductions. The GDN, attention and flex kernels are the slow path's.
+- **The rest is the slow path's**: routing (bf16 logits via `rowgemm`, fp32 softmax / top-k, §7 item 8), the GDN kernels, flex
+  attention (its BlockMask now built once per batch, `Inputs.dense_block_mask`, instead of per layer), the indexer, the lm head.
+
+### 10.2 Speed, step by step (the 220-view parity fixture, 87,058 tokens, `token_budget 8192`, GPU busy)
+
+| step | tok/s | what changed |
+|---|---|---|
+| slow path (§4, §9) | 2,400 | |
+| W4A8 experts + block int8 dense + compiled elementwise | 10,050 | the 77 % of §9 gone; HC and elementwise now dominate |
+| fixed-order combine as pointwise adds, tuned block tile, one BlockMask per batch | 14,140 | a compiled `sum(1)` over the slots had become a 2.5 ms reduction per layer |
+| HC kernels (norm, rowgemm down+inject, up_mix), small linears on rowgemm | 16,450 | HC 205 -> 109 ms per 10.8k-token slice |
+| inject_norm, compiled PLE conv and plan, no duplicate HC weights | 17,330 | |
+
+Wall 5.05 s for the fixture (17,240 tok/s wall; the Scorer's host work overlaps). The first batch of a process pays ~6.6 s of
+inductor compiles (the engine's warmup). Peak memory 20.97 GiB at `token_budget 8192`; at 16,384 the fixture runs at 16,830 tok/s
+(21.94 GiB): the batches are already big enough at 8k, and the per-token work is not launch-bound any more.
+
+**The profile after** (the §9 slice, 10,840 tokens, kernel time 1.28 s against 6.99 s, 118 us per token): experts' GEMMs 132 ms
+(`gate_up` 85, `down` 44), block int8 GEMMs 91 (GDN in_proj 51, out_proj 20, attention 19), HC 104 (rowgemm + up_mix 79,
+inject_norm 48 shared with the MoE combine), GDN kernels 74, flex 50, GDN conv + norms 40, MoE combine 45, GDN in_proj 51,
+indexer 22, lm head 21, plan 21, router 15, shared 14, PLE 7. Nothing is above 10 % any more; the remaining time is spread over
+memory-bound passes on `[T, 8192]` tensors (HC, inject, conv input) and the expert kernels, which run at half the TOPS of the
+dense int8 GEMM (the per-group fp32 scaling epilogue; a second tuning round - weight tiles N-major with `tl.trans`, other stage
+counts, 16 warps - found nothing better than the 181 TOPS tile).
+
+### 10.3 Invariance and parity
+
+`scripts/qwen4_score.py invariance` on the fast path: **156 / 156 reads bit-identical** alone vs packed vs reversed, after each
+step. The opt-in kernel tests (`tests/test_moe_w4a8.py`, `tests/test_i8gemm_blk.py`, `SPINF_QWEN4_GPU=1`) check the kernels
+against a torch reference with the same scaling order (max |d| 1e-3 on real layer-5 weights) and that rows are identical alone,
+in a 2,000-row batch, and permuted. Parity against vLLM on the fixture: corr 0.966, mean |Δ log-prob| 0.90, argmax agreement
+184 / 220 (slow path 0.972 / 0.83 / 188 / 220). Fast against slow on the same reads: mean |Δ| 0.91 (median 0.63), argmax
+agreement 196 / 220 - the two paths of this engine differ from each other as much as either differs from vLLM, which is the §6
+noise floor of this model (the router's near-ties), not a bias of the int8 activations (the task-level gate, §10.5, is the check
+that matters).
+
+### 10.4 Throughput through the engine server (decider100: 2,211 jobs, 4,786 prompts, 3.2M tokens)
+
+The engine as deployed (`serve ... --token-budget 8192`, the fast path, one RTX 4090) under a client that sends the decider100
+job list in the lab's chunks (<= 600k characters / 1,000 jobs per call, 25 calls): 2,211 jobs, 4,786 prompts, 3,199,106 prompt
+tokens, which the aligned packing turns into **1,409,375 packed tokens** (2.27 prompt tokens per computed token: the prompts of a
+job share their prefix).
+
+| | GPU busy | packed tok/s (computed) | wall | prompt tok/s (wall) |
+|---|---:|---:|---:|---:|
+| engine, fast path, warm (second pass) | 82.3 s | **17,124** | 84.4 s | **37,900** |
+| engine, fast path, first 700 jobs on a fresh server, both passes | 25.6 s | 17,725 | 26.7 s | - |
+| vLLM gptq_marlin, same prompts, prefix caching on, 8 / 16 concurrent (research README) | - | - | 135 / 120 s | 23,698 / 26,737 |
+| vLLM, prefix caching off, 8 / 16 concurrent (every token computed) | - | 13,752 / 14,816 | 233 / 216 s | 13,752 / 14,816 |
+
+Read in wall time on the same job list, the engine is 1.4-1.8x vLLM (84 s against 120-135 s; vLLM's "prompt tok/s" counts the
+cached prefixes as read). Read in computed tokens, the engine's 17.1k is 1.2x vLLM's pure-compute rate (13.8-14.8k, prefix
+caching off). **The target of this stage, 23k computed tokens/s, is not reached: 17.1-17.7k is where the fast path stands.** The
+remaining time is spread (§10.2): the expert kernels at half the TOPS of the dense GEMM and the memory-bound passes on the
+`[T, 8192]` residual are the next items, with CUDA graphs for the per-layer launch overhead.
+
+**Cold start.** The first pass over the whole list on a fresh server took 381 s of wall for 91.5 s of GPU time, the second 84 s
+for 82 s. Not compiles: a fresh server over the first 700 jobs ran its first pass at wall = GPU time (26.7 / 25.6 s), and dynamo
+logged nine recompiles in all (flex_attention's pytree guard). The evidence points at the PLE table: 19.2 GB of fp8 n-gram
+embeddings memory-mapped on the host and gathered per token, so a corpus the process has not seen touches pages not yet in the
+page cache, and a 3.2M-token pass over new text pays disk latency (the checkpoint sat on a rotating disk); after that pass the
+whole table was resident (`fincore`: 19.2 of 19.2 GB) and the second pass ran at GPU speed. Since then the table is copied into
+host memory at load, one sequential read per shard (`Qwen4Options.ple_resident`, the default; `ple_resident=0` keeps the memory
+maps for a host short of RAM): 19 GB of host memory, and the first pass over new text runs at the engine's speed.
+
+### 10.5 The quality gate (task level)
+
+The lab harness (`decider_bench.py run`, the `qwen4-prefill` chat frame, the engine's exact reads, the empty floor read on the
+engine) on all eleven decision sets, against the slow path on the same engine and the two vLLM reads of §6 (vLLM on this
+checkpoint; vLLM on the checkpoint with the PLE table in bf16). Headline = the reading chosen on dev for each set (raw,
+floor-calibrated `p / floor_p`, or batch-calibrated).
+
+| set (headline reading) | fast path | slow path | vLLM, this checkpoint | vLLM, PLE bf16 |
+|---|---:|---:|---:|---:|
+| judgebench (raw) | 77.43 | 77.14 | 77.71 | 75.71 |
+| circa (raw) | 78.40 | 78.20 | 77.60 | 78.50 |
+| winogrande (bc) | 83.58 | 82.48 | 83.35 | 83.19 |
+| fpb (cal) | 72.77 | 71.42 | 73.40 | 72.56 |
+| bbh (raw) | 66.89 | 66.53 | 67.23 | 66.48 |
+| jevbench (bc) | 82.88 | 81.98 | 80.18 | 81.08 |
+| tabfact (cal) | 84.68 | 84.68 | 84.58 | 84.18 |
+| contractnli (raw) | 80.92 | 81.25 | 81.30 | 80.92 |
+| belebele (bc) | 96.40 | 96.67 | 96.67 | 96.27 |
+| truthfulqa (raw) | 82.39 | 82.54 | 81.79 | 84.03 |
+| ragtruth (cal) | 77.96 | 79.00 | 76.07 | 75.85 |
+| **mean** | **80.39** | **80.17** | **79.99** | **79.89** |
+
+Fast against slow: six sets up, five down, +0.2 at the mean; against vLLM every set of both paths sits inside the two vLLM
+runs' own spread or above it. The movement is the noise of this model, measured three ways on the first four sets' items:
+
+- **decision flips** (raw reading): slow vs fast 10.2 / 6.5 / 6.1 / 7.0 % of the items (winogrande / circa / fpb / ragtruth);
+  the two vLLM runs against each other, which differ only in the PLE table's precision, 9.9 / 8.9 / 11.4 / 9.9 %; each path
+  against vLLM 6-11 %. The fast path is no further from the slow path than vLLM is from itself.
+- **label probabilities**: mean |Δp| per class slow vs fast 0.044 / 0.027 / 0.038 / 0.046; vLLM vs vLLM 0.043 / 0.034 / 0.062 /
+  0.070.
+- **direction**: up on some sets, down on others, on both paths.
+
+A note on the harness: the first reading of these runs showed the engine 3 points under vLLM on fpb and ragtruth. That was the
+lab's engine backend not reading the empty floor, so the floor-calibrated headline of those sets was the raw reading in disguise
+(70.17 and 72.85 for the slow path). The backend now reads the floor on the engine too (one read per distinct template and
+option set, cached apart from the views), and the table above uses it on every column.
+
+The gate as the plan states it (equal to the slow path within noise) holds: the fast path is deployable in its place.

@@ -6,9 +6,10 @@ from spinf_serve.models.base import Stack
 
 def stacks() -> dict[str, type[Stack]]:
     from spinf_serve.models.gemma4 import Gemma4Stack
+    from spinf_serve.models.qwen4moe.qwen4 import Qwen4MoeStack
     from spinf_serve.models.qwen35.qwen import Qwen35Stack
 
-    return {"gemma4": Gemma4Stack, "qwen35": Qwen35Stack}
+    return {"gemma4": Gemma4Stack, "qwen35": Qwen35Stack, "qwen4moe": Qwen4MoeStack}
 
 
 def stack_for(model_dir: str, family: str = "") -> Stack:

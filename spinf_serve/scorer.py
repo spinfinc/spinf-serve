@@ -89,14 +89,12 @@ class Scorer:
         """stack: a models.base.Stack built by the caller (research: options with tensors), else the family's from the manifest or
         the checkpoint (models/registry.py)"""
         import torch
-        from transformers import AutoTokenizer
 
         self.cfg = cfg = cfg or EngineConfig()
         self.torch = torch
         self.device = torch.device(device)
         torch.cuda.set_device(self.device)
         self.model_dir, self.weights_source = (cfg.model_dir, "config") if cfg.model_dir else find_weights(cfg.model_id, cfg.revision)
-        self.tok = AutoTokenizer.from_pretrained(self.model_dir)
         from spinf_serve import media
         from spinf_serve.models.registry import stack_for
 
@@ -108,6 +106,7 @@ class Scorer:
         self.stack = stack or stack_for(
             self.model_dir, family
         )  # the family's behaviour (models/base.py): build, forward, captures, decoder
+        self.tok = self.stack.tokenizer(self.model_dir)
         self.hybrid = self.stack.hybrid  # Gated DeltaNet + full attention (qwen.py): run along TreePlans
         media.SCHEME["image"] = self.stack.image_scheme  # the image preprocessing the protocol applies (one model per process)
         self.model, self.tcfg = self.stack.build(cfg, self.model_dir, self.device)
@@ -337,6 +336,12 @@ class Scorer:
     def readout(self) -> bool:
         """a decision model: options are scored by its readout over the answer codes, not by an LM head (qwen.load_readout)"""
         return getattr(self.model, "_readout", None) is not None
+
+    @property
+    def extraction(self) -> bool:
+        """whether this engine decodes extraction slots: an LM head and a stack with a decoder (the service refuses the slots
+        otherwise, as it does for a readout model)"""
+        return not self.readout and self.stack.extraction
 
     def _logprobs(self, h):
         """read rows [S, hidden] -> log-probs [S, vocab] fp32, final soft-capping included; self.lm_head (EngineConfig.lm_head,

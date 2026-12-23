@@ -134,7 +134,7 @@ class ScoreService:
                 self.scorer.score([Job(f"warmup{n}", prompts, [[" fast", " slow"], [" quick", " lazy"]])])
         self.scorer.monitor_force = None
         self.boot["warmup_s"] = round(time.perf_counter() - t0, 1)
-        if self.scorer.readout:  # a decision model reads options only: no extraction (score_request refuses the slots)
+        if not self.scorer.extraction:  # options only (a decision model's readout, or a stack without a decoder): no extraction warmup
             self.boot["warm"] = True
             self._idle_level()
             return
@@ -225,7 +225,7 @@ class ScoreService:
         if req.model.lower() not in self.model_names:
             raise protocol.Rejected("model_not_served", f"This engine serves {self.cfg.served_model}, not {req.model}.", "model")
         media = self.scorer.model._media
-        if self.scorer.readout and req.limits.max_extractions_per_input:
+        if not self.scorer.extraction and req.limits.max_extractions_per_input:
             req = req.model_copy(update={"limits": req.limits.model_copy(update={"max_extractions_per_input": 0})})
         tc = time.perf_counter()
         c = compiler.compile_request(

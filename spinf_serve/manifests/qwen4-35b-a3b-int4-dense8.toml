@@ -1,0 +1,22 @@
+# Qwen4-35B-A3B (MoE), our GPTQ copy: routed experts int4 (group 64), dense projections int8 (group 128), the PLE n-gram table fp8.
+# Served on one 24 GB card through the batch-invariant fast path of docs/QWEN4.md (options scoring only: no extraction slots, no
+# generation, no media). The checkpoint and its recipe: quantizations/qwen4-35b-a3b-int4 on the Hub repo.
+id = "spinf/qwen4-35b-a3b-int4"
+name = "spinf Qwen4 35B-A3B"
+aliases = []
+family = "qwen4moe"
+capabilities = ["score"]
+media = []
+
+[source]
+repo = "spinf/qwen4-35b-a3b-int4"
+revision = "268824cfecdd84bfd135a688c7649137343378ed"
+format = "gptq-int4-g64-int8-g128"
+
+[quant]
+default = "auto"                     # the fast path (W4A8 experts, block-scaled int8 dense GEMMs); the stack option mode=bf16 is the slow reference
+allowed = ["bf16", "i8"]
+
+[limits]
+token_budget = 8192                  # ~20 GB of weights on a 24 GB card leave ~3 GB for activations (QWEN4.md)
+max_tokens = 8192

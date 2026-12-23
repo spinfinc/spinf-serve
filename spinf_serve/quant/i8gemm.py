@@ -363,6 +363,81 @@ def split_gdn_in(x, q, s, inv_sw, sw_ext, keep, out_idx, w_out_ext, extra8, conv
     return out
 
 
+@triton.jit
+def _gemm_blk(
+    a,
+    b,
+    c,
+    sa,
+    sb,
+    M,
+    N,
+    K,
+    sam,
+    sbn,
+    scm,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    # as _gemm with the weight scale per output channel AND K block: sb [N, K / BK] (fp16 or fp32), so an int8 weight quantized
+    # in groups of BK input channels (the GPTQ int8 g128 dense projections of Qwen4) runs as stored, no dequantized copy. Each K
+    # block's dot is exact in int32 (|a| <= 127, |b| <= 128, BK terms), scaled by sa[m, kb] sb[n, kb] and added in ascending kb
+    # order: a row's result is independent of M and of the tile shape (batch-invariant), as _gemm's
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BM)
+    num_n = tl.cdiv(N, BN)
+    group = GROUP * num_n
+    gid = pid // group
+    first_m = gid * GROUP
+    gsize = min(num_m - first_m, GROUP)
+    pid_m = first_m + ((pid % group) % gsize)
+    pid_n = (pid % group) // gsize
+    om = pid_m * BM + tl.arange(0, BM)
+    on = pid_n * BN + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    m_m = om < M
+    m_n = on < N
+    pa = a + om[:, None].to(tl.int64) * sam + ok[None, :]
+    pb = b + on[None, :].to(tl.int64) * sbn + ok[:, None]
+    nkb = K // BK
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for kb in range(0, nkb):
+        part = tl.dot(tl.load(pa, mask=m_m[:, None], other=0), tl.load(pb, mask=m_n[None, :], other=0))
+        s_a = tl.load(sa + om * nkb + kb, mask=m_m, other=0.0)
+        s_b = tl.load(sb + on * nkb + kb, mask=m_n, other=0.0).to(tl.float32)
+        acc += part.to(tl.float32) * (s_a[:, None] * s_b[None, :])
+        pa += BK
+        pb += BK
+    tl.store(c + om[:, None].to(tl.int64) * scm + on[None, :], acc.to(tl.bfloat16), mask=m_m[:, None] & m_n[None, :])
+
+
+BLK_CONFIG = (128, 64, 3, 4)  # (BM, BN, stages, warps) of gemm_blk: the fastest on every Qwen4 dense shape on a 4090 (313-351 TOPS,
+# QWEN4.md §10); one fixed configuration, a row's result does not depend on it
+
+
+def gemm_blk(x8, sx, w8, sb, config=None):
+    """x8 [M, K] int8, sx [M, K / BLK] fp32, w8 [N, K] int8 (values -128 .. 127), sb [N, K / BLK] fp16 / fp32 group scales ->
+    [M, N] bf16: y[m, n] = sum over K blocks of (exact int32 dot) sx[m, kb] sb[n, kb], in kb order"""
+    M, K = x8.shape
+    N = w8.shape[0]
+    assert K % BLK == 0 and sx.shape == (M, K // BLK) and sx.is_contiguous() and x8.stride(1) == 1 and w8.stride(1) == 1
+    assert sb.shape == (N, K // BLK) and sb.is_contiguous()
+    BM, BN, stages, warps = config or BLK_CONFIG
+    c = torch.empty(M, N, dtype=torch.bfloat16, device=x8.device)
+    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
+    strides = (x8.stride(0), w8.stride(0), c.stride(0))
+    _gemm_blk[grid](x8, w8, c, sx, sb, M, N, K, *strides, BM=BM, BN=BN, BK=BLK, GROUP=8, num_stages=stages, num_warps=warps)
+    return c
+
+
+def linear_blk(x, w8, sb):
+    """the W8A8 linear over a group-128 int8 weight: x [M, K] (bf16) -> [M, N] bf16, the activation block-quantized (quantize)"""
+    x8, sx = quantize(x)
+    return gemm_blk(x8, sx, w8, sb)
+
+
 def gemm(x8, sx, w8, sw, config=None):
     """x8 [M, K] int8, sx [M, K / BLK] fp32, w8 [N, K] int8, sw [N] fp32 -> [M, N] bf16"""
     M, K = x8.shape

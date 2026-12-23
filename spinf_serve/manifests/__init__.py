@@ -24,7 +24,7 @@ class Source(BaseModel):
     repo: str
     # the Hub commit hash; required for an available model (an unpinned download could fetch weights the engine was never checked on)
     revision: str = ""
-    format: Literal["safetensors-bf16", "fp8-static", "gptq-int4-g32"]
+    format: Literal["safetensors-bf16", "fp8-static", "gptq-int4-g32", "gptq-int4-g64-int8-g128"]
 
 
 class Quant(BaseModel):
@@ -49,7 +49,7 @@ class Manifest(BaseModel):
     name: str
     aliases: list[str] = Field(default_factory=list)
     status: Literal["available", "planned"] = "available"
-    family: Literal["gemma4", "qwen35"]
+    family: Literal["gemma4", "qwen35", "qwen4moe"]
     source: Source
     quant: Quant
     head: Literal["lm_head", "readout"] = "lm_head"
