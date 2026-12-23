@@ -18,6 +18,7 @@ The public fixture: 24 Wikinews articles (250-450 words each, 8,094 words in all
 | `wikinews_20261024.spinf-qwen3.8-27b-int4.json.gz` | `spinf/qwen3.8-27b-int4` | i8 (int4-i8-split) | RTX 4090, fresh compile (re-recorded 2026-12-20, see below) |
 | `wikinews_20261024.spinf-qwen3.8-27b-int4.rot.json.gz` | `spinf/qwen3.8-27b-int4` | i8 rotate (int4-i8-split-rot, `SPINF_STACK_OPTIONS=rotate=1`) | RTX 4090, fresh compile |
 | `wikinews_20261024.spinf-gemma-4-31b-fp8.json.gz` | `spinf/gemma-4-31b-fp8` | fp8s | L40S |
+| `wikinews_20261024.spinf-qwen4-35b-a3b-int4.json.gz` | `spinf/qwen4-35b-a3b-int4` | the fast path (int4-g64-int8-g128-w4a8, token budget 8192) | RTX 4090, fresh compile (2026-12-23) |
 
 **Record references from a fresh compile cache.** The Qwen i8 reference of 0.1.0-0.1.2 had been recorded in a development
 environment whose inductor / triton cache held an older compiled variant of the engine's glue kernels (docs/PRECISION.md §2: a
