@@ -901,9 +901,11 @@ def build_model(cfg, model_dir: str, device, options):
     # extraction (qwen4_decode): the captures a stream may hold next to the forward's peak (~20 GB of weights on a 24 GB card leave
     # little next to the forward's peak at budget 8192), the groups held for one decode and a decoder chunk's working set (both
     # estimated as the decoder will allocate them: mostly the recurrent row caches, which exist only while the chunk decodes,
-    # after the forward's activations are freed; the held captures themselves are small). A step costs the same for 1 or 10
-    # groups (launch-bound), so a chunk holds as many as the card allows
-    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 2.0, 2.5
+    # after the forward's activations are freed; the held captures themselves are small). A step's cost grows slowly with the
+    # chunk (the expert weights are read once per step: 47 ms at 60 slots, 60 ms at 150 on 1,500-token prefixes), so a chunk
+    # holds as many groups as the card allows: 5 groups of 5 prompts at 1,500 tokens, peak 20.8 GiB at budget 8192 (21.9 at
+    # 3,000 tokens)
+    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 3.0, 3.5
     model._load_s = time.perf_counter() - t0
     model._device_bytes = sum(t.numel() * t.element_size() for t in list(model.parameters()) + list(model.buffers()) if t.is_cuda)
     model._device_bytes += model._lm_weight.numel() * 2
