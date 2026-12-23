@@ -42,7 +42,9 @@ def plan(idx: torch.Tensor, n_experts: int, bm: int = BM):
     NB = (P + n_experts * (bm - 1)) // bm
     flat = idx.reshape(-1)
     e_sorted, perm = torch.sort(flat, stable=True)
-    counts = torch.bincount(e_sorted, minlength=n_experts)
+    # a histogram without bincount: bincount sizes its output from the data's max, a device-to-host read per call that
+    # stalls the launch queue once per layer (the whole plan is otherwise sync-free)
+    counts = torch.zeros(n_experts, dtype=torch.int64, device=dev).scatter_add_(0, e_sorted, torch.ones_like(e_sorted))
     padded = (counts + bm - 1) // bm * bm
     pstart = torch.cumsum(padded, 0) - padded
     ustart = torch.cumsum(counts, 0) - counts

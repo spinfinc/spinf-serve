@@ -112,6 +112,7 @@ class Qwen4MoeStack(Stack):
     def __init__(self, options: Qwen4Options | None = None):
         self._options = options
         self.options = options or Qwen4Options()
+        self._copy_stream = None  # stage: the host -> device copies of a batch's inputs
 
     @staticmethod
     def detect(model_dir: str) -> bool:
@@ -213,10 +214,6 @@ class Qwen4MoeStack(Stack):
         real = b.art >= 0
         R = int(real.sum())
         rows = plan.rows
-        pc = np.zeros(rows, np.int64)
-        pc[:R] = b.pos[real]
-        st["pos"][:rows].copy_(torch.from_numpy(pc))
-        pos = st["pos"][:rows].to(dev, non_blocking=True)
         model = sc.model
         H = model.tc.hidden_size
         n = sc.max_tokens
@@ -224,23 +221,50 @@ class Qwen4MoeStack(Stack):
             st["q4_emb"] = torch.empty((n, H), dtype=torch.bfloat16).pin_memory()
             st["q4_ple"] = torch.empty((n, model.tc.ple_embed_dim), dtype=torch.bfloat16).pin_memory()
             st["q4_taps"] = torch.empty((n, model.tc.ple_conv_kernel_size), dtype=torch.int64).pin_memory()
-        x = model.embed(b.ids[real], rows, st["q4_emb"])
+            st["q4_pos"] = torch.empty((n,), dtype=torch.int64).pin_memory()
+            st["q4_ev"] = None
+        if st["q4_ev"] is not None:
+            st["q4_ev"].synchronize()  # the copies issued from these buffers two forwards ago are done
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(dev)
+        main = torch.cuda.current_stream(dev)
+        pc = np.zeros(rows, np.int64)
+        pc[:R] = b.pos[real]
+        st["q4_pos"][:rows].copy_(torch.from_numpy(pc))
+        x_host = model.embed(b.ids[real], rows, st["q4_emb"], to_device=False)
         ple_emb = ple_taps = None
         if b.q4_ple is not None:
             emb, taps = b.q4_ple
             st["q4_ple"][:rows, : emb.shape[1]][:R].copy_(emb)
             if rows > R:
                 st["q4_ple"][R:rows].zero_()
-            ple_emb = st["q4_ple"][:rows].to(dev, non_blocking=True)
             tp = np.full((rows, taps.shape[1]), -1, np.int64)
             tp[:R] = taps
             st["q4_taps"][:rows].copy_(torch.from_numpy(tp))
-            ple_taps = st["q4_taps"][:rows].to(dev, non_blocking=True)
+        # the host -> device copies go on their own stream (the forward waits on q4_ev at its start): on the compute stream they
+        # would run between two forwards with the compute idle (~4 ms per forward of embedding and n-gram rows); the device
+        # buffers are allocated on the compute stream, which frees them after the forward, when the copies are long done
+        pos = torch.empty(rows, dtype=torch.int64, device=dev)
+        x = torch.empty((rows, H), dtype=torch.bfloat16, device=dev)
+        if b.q4_ple is not None:
+            ple_emb = torch.empty((rows, st["q4_ple"].shape[1]), dtype=torch.bfloat16, device=dev)
+            ple_taps = torch.empty((rows, st["q4_taps"].shape[1]), dtype=torch.int64, device=dev)
+        cs = self._copy_stream
+        cs.wait_stream(main)
+        with torch.cuda.stream(cs):
+            pos.copy_(st["q4_pos"][:rows], non_blocking=True)
+            x.copy_(x_host, non_blocking=True)
+            if b.q4_ple is not None:
+                ple_emb.copy_(st["q4_ple"][:rows], non_blocking=True)
+                ple_taps.copy_(st["q4_taps"][:rows], non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(cs)
+        st["q4_ev"] = ev
         sel = sel_tables = None
         if b.q4_sel is not None:
             sel, tables = b.q4_sel
             sel_tables = tuple(torch.from_numpy(t).to(dev, non_blocking=True) for t in tables)  # partial num / idx, full num / idx
-        return {"plan": plan, "pos": pos, "x": x, "ple_emb": ple_emb, "ple_taps": ple_taps, "sel": sel, "sel_tables": sel_tables}
+        return {"plan": plan, "pos": pos, "x": x, "ple_emb": ple_emb, "ple_taps": ple_taps, "sel": sel, "sel_tables": sel_tables, "ev": ev}
 
     def forward(self, sc, b, inputs: dict, masks: dict):
         from spinf_serve.models.qwen4moe.model import Inputs
@@ -260,6 +284,7 @@ class Qwen4MoeStack(Stack):
         with torch.no_grad():
             if b.media:
                 raise RuntimeError("qwen4: images are not supported yet")
+            torch.cuda.current_stream(sc.device).wait_event(inputs["ev"])  # the staged inputs (stage: the copy stream)
             H = sc.model(inputs["x"], inputs["pos"], inp)  # [rows, hidden]
             R = plan.sidx.shape[0]
             return H.new_zeros(b.length, H.shape[-1]).index_copy_(0, plan.sidx, H[:R])[None]

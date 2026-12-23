@@ -6,8 +6,8 @@ dequantized per hit, 2,400 tokens/s) and the fast path (§10: a grouped W4A8 Tri
 GEMMs for the dense projections, the elementwise work compiled). The log-probs agree with vLLM's only to the precision the model
 itself allows (mean |Δ log-prob| 0.83, 85 % of argmax decisions on the slow path), which is far from the 0.1 / 99 % gate of the
 plan: §6 shows why no bf16 implementation can do better and what the gate has to become (task-level, §10.5). The fast path
-computes 17.1k packed tokens/s through the server on the decider100 job list (1.2x vLLM's pure-compute rate, 1.4-1.8x vLLM in wall
-time on the same list, short of the 23k computed tokens/s aimed at), bit-identical across batch compositions, and equal to the
+computes 18.8k packed tokens/s through the server on the decider100 job list after the second kernel round (§11; 1.3x vLLM's
+pure-compute rate, 1.55-1.74x vLLM in wall time on the same list, short of the 23k computed tokens/s aimed at), bit-identical across batch compositions, and equal to the
 slow path on four task-level sets within the model's own noise (§10.5).** Extraction decoding, images and CUDA graphs are not
 written; the manifest
 `spinf/qwen4-35b-a3b-int4` stays `planned` without a pinned revision. The code is `models/qwen4moe/` (`config.py`,
@@ -412,3 +412,101 @@ lab's engine backend not reading the empty floor, so the floor-calibrated headli
 option set, cached apart from the views), and the table above uses it on every column.
 
 The gate as the plan states it (equal to the slow path within noise) holds: the fast path is deployable in its place.
+
+## 11. The second kernel round (bit-identical to the 0.1.4 fast path)
+
+The §10.4 target (23k computed tokens/s) was open; this round took the remaining compiled elementwise work and the host-side
+syncs into Triton kernels under one rule: every log-prob stays **bit-identical** to the shipped parity reference
+(`fixtures/wikinews_20261024.spinf-qwen4-35b-a3b-int4.json.gz`), so no quality gate is needed and the shipped numerics are the
+numerics. Measured on the same RTX 4090, `token_budget 8192`, the fast path.
+
+### 11.1 What changed
+
+- **GDN front and back in two kernels** (`gdn_kernels.py`). `pre`: the four conv taps, silu, the L2 norm of q and k and the
+  split into contiguous q / k / v in one pass over `[T, 8192]` (the compiled `gdn_pre` was a pointwise kernel plus a reduction
+  kernel plus three copies); `gates`: beta and the fp32 decay; `post_q`: the gated RMS norm of the recurrence output with the
+  int8 per-token quantization of the out_proj input fused (one bf16 write and one read of `[T, 4096]` gone).
+- **The MoE tail in one kernel** (`hc_kernels.inject_norm_moe`): the combine of the eight expert slots plus the shared expert
+  (`fused.moe_out`), the inject into the four residual streams and the next norm; the `[T, 2048]` block output is never
+  written.
+- **The HC down and inject projections in one Triton GEMM** (`hc_kernels.down`): `[T, 8192] x [8192, 256 + 4]` with the
+  silu / sigmoid epilogue of `fused.hc_mid_inj` fused, the four inject rows padded to 16 (the smallest `tl.dot` width) at
+  load; x is read once for both.
+- **The router and the shared gate in one GEMM** (`gate_sg_w`, `[E + 1, H]`): the shared gate's logit is a strided column
+  of the router's output; `moe.route_logits` routes from the logits.
+- **The shared expert reuses the experts' int8 activations** (`x8, sx`) instead of quantizing its input again.
+- **No device-to-host sync in the expert plan**: the per-expert histogram is a `scatter_add_` into a fixed `[E]` tensor
+  instead of `bincount` (whose output size the host had to learn).
+- **The inputs on a copy stream**: the embedding ids, PLE rows, taps and positions of the next batch are staged into pinned
+  memory and copied on a second stream; the forward waits on the event.
+- `gemm_blk` at 2 pipeline stages (3 before: the same speed, less shared memory).
+
+The kernels replicate the compiled path's arithmetic rather than a textbook's: inductor's fused pointwise chains round to bf16
+only where the graph does (`silu` as `x / (exp(-x) + 1)`, `sigmoid` as `tl.sigmoid`, `rsqrt` from libdevice, fma contraction
+on), and `tests/test_qwen4_kernels.py` (`SPINF_QWEN4_GPU=1`) checks each kernel bitwise against the `torch.compile`'d
+function it replaces, at T = 1, 5, 64 and 1,000 rows. Three things had to be learned the hard way:
+
+1. **A `tl.sum` is a different sum in a different tile.** The reduction tree of a Triton reduction follows the tile's layout
+   (tile shape x `num_warps`), and inductor's deterministic mode fixes its reduction kernels to one configuration (the
+   second-largest block). `gdn_kernels.pre` emulates the compiled reduction tree with explicit pairwise sums (layout
+   independent); `post_q` matches it with one tile (`BM 16`, 8 warps, see `POST_TILE`; BM 16 with 4 warps does not). The GPU
+   tests pin the pair.
+2. **The compiled combine sums the expert slots last to first.** `fused.moe_out` adds the eight slots in slot order in its
+   source; the LLVM backend turns the chain into an ordered vector reduction and gathers the elements in reverse. The two
+   orders differ in the last fp32 bit about every thousandth element and in the bf16 output about once per 10^7 - two reads of
+   the 1,344-cell fixture moved by 0.25 nats until `inject_norm_moe` summed in the same order
+   (`test_inject_norm_moe_sums_the_slots_in_the_compiled_order` reproduces it with spread magnitudes over 16M elements).
+3. **Compile caches can hold stale variants.** A reference computed through a warm inductor autotune cache used a different
+   pointwise configuration than a fresh compile of the same source, and the Triton cache once served a kernel that made the
+   whole parity check fail (`lp_max_abs 5.0`) while fresh caches passed. Parity and references must run with fresh
+   `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR`; the §10 reference was recorded that way and this round's checks were too.
+
+### 11.2 Speed, step by step (the first 700 decider100 jobs, 453,066 packed tokens, second pass in the process)
+
+| step | GPU busy tok/s | wall tok/s | what changed |
+|---|---:|---:|---|
+| 0.1.4 fast path (§10) | 17,805 | 17,067 | |
+| plan without the sync, copy stream, MoE tail kernel, HC down GEMM, 2 stages | 17,453 | 16,899 | within noise: each item small, the GPU was the limit |
+| + GDN pre / gates / post_q kernels | 19,431 | 18,756 | the compiled conv, norms and quant: 243 ms -> 75 per profiled slice |
+| + router and shared gate in one GEMM, shared expert on x8 | 19,505 | 18,818 | noise-level |
+| + slots summed in the compiled order (the fix of 11.1.2) | 19,494 | 18,759 | free; this is the state measured below |
+
+The parity fixture (29,585 tokens) runs at 18,840 tok/s GPU busy (17,330 in §10.2). Peak memory 21.05 GiB (20.97 before: the
+padded down weights).
+
+**The profile after** (the 150-job slice, 44,442 tokens, 7 forwards, 2,194 ms of kernel time against 2,438 before: 49.4 us
+per token, 54.8 before). Experts 512 ms (`gate_up` 336, `down` 176; unchanged), block int8 GEMMs 369 (GDN in_proj 209,
+out_proj 67, attention 93), HC 332 (`down` 177, `up_mix` 154; 324 before: the fused down GEMM runs at rowgemm's speed and
+the epilogue it absorbed was small), MoE tail 164 (was `moe_out` 88 + `inject_norm` 98), attention-side `inject_norm` 101,
+GDN recurrence 117 + chunk kernels 46, GDN `pre` 43 and `post_q` 31 (the compiled conv and norm front was 161, the post norm
+and quant 62 + 20), flex 105, router 60, expert sort 27 (was 74: the histogram sync), shared expert 42 (was 57), lm head 41,
+input copies 30, PLE 28. 3,837 device ops per forward (4,318 before).
+
+Where it stands: the `[T, 8192]` passes run at the card's bandwidth (`inject_norm_moe` 0.59 ms for 550 MB of traffic at
+6,350 rows = 930 GB/s; `inject_norm` 920 GB/s; `up_mix` 770 GB/s), the HC down GEMM is tensor-core bound in bf16 (~90 TFLOPS
+on `[6,350 x 8192] x [8192 x 272]`), the dense int8 GEMMs and the expert kernels are where §10 left them. The bit-identical
+pool that is left is small: a fused top-k router (~35 ms, 1.6 %), the expert sort as a counting sort (~20 ms), the quantization
+of the block input fused into `up_mix` (~30 ms), and the down GEMM fused into `inject_norm` so the normed `[T, 8192]` tensor
+is neither written nor re-read (~100 ms, 5 %, if the GEMM keeps its efficiency at the smaller row tile it would need) - all of
+it together is 21-22k, not 23k. Beyond that the numerics change: int8 HC GEMMs (`down`, `up_mix`; ~80 ms, 4 %; an option
+under the §10.5 gate) and above all the expert kernels, 23 % of the time at half the TOPS of the dense GEMM, where the §10
+tuning round found nothing. **23k computed tokens/s is out of reach without changing the arithmetic; this round delivers
++9 % with the arithmetic unchanged.**
+
+### 11.3 Through the engine server (the §10.4 client: 2,211 jobs, 1,409,375 packed tokens)
+
+| | GPU busy | packed tok/s (computed) | wall | prompt tok/s (wall) |
+|---|---:|---:|---:|---:|
+| 0.1.4 fast path, warm (§10.4) | 82.3 s | 17,124 | 84.4 s | 37,900 |
+| this round, first pass on a fresh server | 77.2 s | 18,260 | 79.8 s | 40,100 |
+| this round, second pass | 75.1 s | **18,760** | 77.5 s | **41,280** |
+
+Against vLLM on the same job list (§10.4: 120-135 s with prefix caching, 13.8-14.8k computed tok/s without) the engine now
+runs 1.55-1.74x the wall and 1.27-1.36x the computed rate.
+
+### 11.4 Numerics
+
+Parity against the shipped reference with fresh compile caches: `lp_exact_share 1.0`, `lp_max_abs 0.0` on all 1,344 reads
+(`python -m spinf_serve --parity ... --passes 2`). `scripts/qwen4_score.py invariance` (39 two-option views spread over the
+fixture, alone vs packed vs reversed): **156 / 156 reads bit-identical**. The reference file is unchanged and the §10.5 gate
+does not need to be re-run: the fast path computes the same numbers as 0.1.4, faster.

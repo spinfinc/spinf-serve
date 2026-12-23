@@ -413,8 +413,9 @@ def _gemm_blk(
     tl.store(c + om[:, None].to(tl.int64) * scm + on[None, :], acc.to(tl.bfloat16), mask=m_m[:, None] & m_n[None, :])
 
 
-BLK_CONFIG = (128, 64, 3, 4)  # (BM, BN, stages, warps) of gemm_blk: the fastest on every Qwen4 dense shape on a 4090 (313-351 TOPS,
-# QWEN4.md §10); one fixed configuration, a row's result does not depend on it
+BLK_CONFIG = (128, 64, 2, 4)  # (BM, BN, stages, warps) of gemm_blk: the fastest on every Qwen4 dense shape on a 4090 (334-354 TOPS
+# at 6,400 rows, 2 stages 10 % ahead of 3 on the out_proj shape, QWEN4.md §10-§11); one fixed configuration, a row's result does
+# not depend on it
 
 
 def gemm_blk(x8, sx, w8, sb, config=None):

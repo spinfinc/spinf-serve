@@ -13,7 +13,11 @@ import torch.nn.functional as F
 
 def route(x, gate_w, top_k: int, norm_topk_prob: bool = True, linear=F.linear):
     """x [T, H], gate_w [E, H] -> (weights [T, k] in the logits' dtype, expert indices [T, k] int64); linear: the GEMM to use"""
-    logits = linear(x, gate_w)
+    return route_logits(linear(x, gate_w), top_k, norm_topk_prob)
+
+
+def route_logits(logits, top_k: int, norm_topk_prob: bool = True):
+    """the router from its logits [T, E] (any row stride) -> (weights [T, k] in the logits' dtype, expert indices [T, k])"""
     probs = torch.softmax(logits.float(), dim=-1)
     order = torch.sort(probs, dim=-1, descending=True, stable=True).indices[:, :top_k]
     w = probs.gather(-1, order)

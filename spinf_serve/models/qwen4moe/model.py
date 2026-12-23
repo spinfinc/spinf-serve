@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spinf_serve.models.qwen4moe import hc, hc_kernels, moe
+from spinf_serve.models.qwen4moe import gdn_kernels, hc, hc_kernels, moe
 from spinf_serve.models.qwen4moe import ple as plemod
 from spinf_serve.models.qwen4moe.fused import Fused
 from spinf_serve.models.qwen4moe.weights import Checkpoint
@@ -181,20 +181,19 @@ class GatedDeltaNet(nn.Module):
     def forward(self, x, plan, rec_idx: bool = True, f: Fused | None = None):
         R = x.shape[0]
         kd = self.hk * self.dk
-        if f is not None:  # the fast path: one int8 GEMM for q k v z, the conv / norms / gates in compiled kernels
+        if f is not None:  # the fast path: one int8 GEMM for q k v z, the conv / norms / gates in Triton kernels (gdn_kernels)
             with section("gdn.in_proj"):
                 y = self.in_proj(x)  # [R, conv_dim + hv dv]
                 ba = rowgemm.linear(x, self.in_proj_ba.w)
             with section("gdn.conv_norm"):
-                q, k, v, g, beta = f.gdn_pre(
-                    y[:, : self.conv_dim], ba, plan.conv, self.conv_wf, self.A_log, self.dt_bias, self.hk, self.hv, self.dk, self.dv
-                )
+                q, k, v = gdn_kernels.pre(y[:, : self.conv_dim], plan.conv, self.conv_wf, self.hk, self.hv, self.dk, self.dv)
+                beta, g = gdn_kernels.gates(ba, self.A_log, self.dt_bias, self.hv)
             with section("gdn.kernels"):
                 o = gdn_tree(q, k, v, g, beta, plan, rec_idx)
-            with section("gdn.gate"):
-                out = f.gdn_post(o, y[:, self.conv_dim :], self.norm_w, self.eps)
+            with section("gdn.gate"):  # the gated norm and the out_proj's input quantization in one pass
+                x8, sx = gdn_kernels.post_q(o, y[:, self.conv_dim :], self.norm_w, self.eps)
             with section("gdn.out_proj"):
-                return self.out_proj(out)
+                return i8gemm.gemm_blk(x8, sx, self.out_proj.q, self.out_proj.s)
         with section("gdn.in_proj"):
             qkv = self.in_proj_qkv(x)  # [R, conv_dim]
             z = self.in_proj_z(x)  # [R, hv dv]
@@ -445,21 +444,24 @@ class MoE(nn.Module):
     def forward_fast(self, x, rows: int, f: Fused):
         """the fast path -> (y [R, k, H] bf16: each routed expert's output times its routing weight, shared [R, H] bf16, the
         shared gate's logits [R, 1]); the combine with the hyper-connection injection is fused.moe_inject"""
-        lin = rowgemm.linear
-        rlin = (lambda a, w: torch.mm(a.float(), w.float().t())) if self.router_fp32 else lin  # noqa: E731
         with section("moe.route"):
-            w, idx = moe.route(x, self.gate_w, self.top_k, self.norm_topk, linear=rlin)
+            if self.router_fp32:
+                w, idx = moe.route(x, self.gate_w, self.top_k, self.norm_topk, linear=lambda a, w: torch.mm(a.float(), w.float().t()))
+                sgl = rowgemm.linear(x, self.shared_gate_w)  # [R, 1]
+            else:  # the router's and the shared gate's logits from one GEMM (a row's logit does not depend on the GEMM's width)
+                logits = rowgemm.linear(x, self.gate_sg_w)  # [R, E + 1]
+                w, idx = moe.route_logits(logits[:, : self.n_experts], self.top_k, self.norm_topk)
+                sgl = logits[:, self.n_experts :]
         ex = self.experts
         with section("moe.quant"):
-            x8, sx = i8gemm.quantize(x)
+            x8, sx = i8gemm.quantize(x)  # the experts' and the shared expert's input
         with section("moe.sort"):
             sp, be = f.moe_plan(idx, ex.n)
         with section("moe.gemm"):
             h8, sh = moe_w4a8.gate_up(moe_w4a8.permute_cols(x8), sx, sp, be, ex.gate_up_q, ex.gate_up_s, ex.inter, self.top_k)
             y = moe_w4a8.down(h8, sh, sp, be, ex.down_q, ex.down_s, w.contiguous(), self.top_k)
         with section("moe.shared"):
-            sgl = lin(x, self.shared_gate_w)  # [R, 1]
-            sh_out = self.shared_down(f.glu(self.shared_gate_up(x)))
+            sh_out = self.shared_down(f.glu(i8gemm.gemm_blk(x8, sx, self.shared_gate_up.q, self.shared_gate_up.s)))
         return y, sh_out, sgl
 
     def forward(self, x, rows: int, moe_rows: int):
@@ -518,15 +520,12 @@ class Layer(nn.Module):
 
     def gated_residual(self, normed, role: str, model, f: Fused):
         """hc.gated_residual on the fast path (hc_kernels) from the already normed streams (hc_kernels.norm / inject_norm): one
-        fixed-tile GEMM for down and inject together, the compiled silu / sigmoid, the fused up GEMM + mix -> (block input
-        [T, H], injection weights [T, S] or None)"""
+        fixed-tile GEMM for down and inject together with the silu / sigmoid in its epilogue, the fused up GEMM + mix -> (block
+        input [T, H], injection weights [T, S] or None)"""
         S = model.tc.hc_count
-        dl = rowgemm.linear(normed, getattr(self, f"{role}_down_inj_w"))  # [T, R (+ S)]
-        R = getattr(self, f"{role}_up_w").shape[1]
-        if dl.shape[1] == R:  # the final mixer: no injection
-            return hc_kernels.up_mix(f.hc_mid(dl, S), getattr(self, f"{role}_up_w"), normed, S), None
-        u, inj = f.hc_mid_inj(dl, R, S)
-        return hc_kernels.up_mix(u, getattr(self, f"{role}_up_w"), normed, S), inj
+        up_w = getattr(self, f"{role}_up_w")
+        u, inj = hc_kernels.down(normed, getattr(self, f"{role}_down_inj_w"), up_w.shape[1], S)  # inj None: the final mixer
+        return hc_kernels.up_mix(u, up_w, normed, S), inj
 
     def forward_fast(self, x, normed, cos, sin, inp: Inputs, model, next_norm_w):
         """-> (the residual streams after the layer, their norm with next_norm_w: the next layer's attention GatedResidual or the
@@ -545,9 +544,8 @@ class Layer(nn.Module):
         with section("hc.gated_residual"):
             h, inj = self.gated_residual(normed, "mlp", model, f)
         y, sh_out, sgl = self.moe.forward_fast(h, model.rows, f)
-        with section("moe.combine"):
-            out = f.moe_out(y, sh_out, sgl)
-            return hc_kernels.inject_norm(x, out, inj, next_norm_w, S, self.eps)
+        with section("moe.combine"):  # the slot sum, the shared expert, the injection and the next norm in one pass
+            return hc_kernels.inject_norm_moe(x, y, sh_out, sgl, inj, next_norm_w, S, self.eps)
 
     def ple_forward(self, x, inp: Inputs, model, f: Fused):
         """ple.ple_forward with the gate and the conv compiled (the two projections as fixed-tile GEMMs)"""
@@ -627,15 +625,15 @@ class Qwen4Model(nn.Module):
             self._sel_mods[id(tree_mod)] = mod
         return mod
 
-    def embed(self, ids_host: np.ndarray, rows: int, buf):
-        """token ids (host int64 [n]) -> [rows, hidden] bf16 on the card through the pinned buffer `buf` [>= rows, hidden]: rows
-        gathered from the host table, zero rows after the n tokens"""
+    def embed(self, ids_host: np.ndarray, rows: int, buf, to_device: bool = True):
+        """token ids (host int64 [n]) -> [rows, hidden] bf16 in the pinned buffer `buf` [>= rows, hidden] (rows gathered from the
+        host table, zero rows after the n tokens), copied to the card unless to_device is False (the stack copies it itself)"""
         n = len(ids_host)
         b = buf[:rows]
         torch.index_select(self.embed_host, 0, torch.from_numpy(ids_host), out=b[:n])
         if rows > n:
             b[n:].zero_()
-        return b.to(self.inv_freq.device, non_blocking=True)
+        return b.to(self.inv_freq.device, non_blocking=True) if to_device else b
 
     def forward(self, x, pos, inp: Inputs):
         """x [R, hidden] embeddings of the compact rows, pos [R] int64 -> [R, hidden] after the final mixer"""
@@ -692,9 +690,6 @@ def build_model(cfg, model_dir: str, device, options):
     def param(name):
         return nn.Parameter(bf16(name), requires_grad=False)
 
-    def param_cat(*names):
-        return nn.Parameter(torch.cat([bf16(n) for n in names]).contiguous(), requires_grad=False)
-
     def int8(module):
         w = ck.int8(module)
         return Int8Linear(w.q.to(device), w.s.to(device), w.group, rows, options.dense_cache and not fast, fast)
@@ -707,8 +702,10 @@ def build_model(cfg, model_dir: str, device, options):
             setattr(layer, f"{role}_down_w", param(pre + "input_mix_weight_down.weight"))
             setattr(layer, f"{role}_up_w", param(pre + "input_mix_weight_up.weight"))
             setattr(layer, f"{role}_inject_w", param(pre + "block_inject_weight.weight"))
-            if fast:  # down and inject as one GEMM (hc_kernels): [R + S, S H]; the separate weights are the slow path's
-                setattr(layer, f"{role}_down_inj_w", param_cat(pre + "input_mix_weight_down.weight", pre + "block_inject_weight.weight"))
+            if fast:  # down and inject as one GEMM (hc_kernels.down): [R + NI, S H]; the separate weights are the slow path's
+                w = torch.cat([bf16(pre + "input_mix_weight_down.weight"), bf16(pre + "block_inject_weight.weight")])
+                R = w.shape[0] - tc.hc_count
+                setattr(layer, f"{role}_down_inj_w", nn.Parameter(hc_kernels.pad_down_inj(w, R, tc.hc_count), requires_grad=False))
                 delattr(layer, f"{role}_down_w")
                 delattr(layer, f"{role}_inject_w")
         m = layer.mixer
@@ -741,6 +738,9 @@ def build_model(cfg, model_dir: str, device, options):
         mo.router_fp32 = options.router_fp32
         mo.gate_w = param(p + "mlp.gate.weight")
         mo.shared_gate_w = param(p + "mlp.shared_expert_gate.weight")
+        mo.n_experts = mo.gate_w.shape[0]
+        if fast:  # the router and the shared expert's gate as one GEMM: [E + 1, H]
+            mo.gate_sg_w = nn.Parameter(torch.cat([mo.gate_w, mo.shared_gate_w]).contiguous(), requires_grad=False)
         if fast:
             mo.shared_gate_up = Int8Linear.cat([int8(p + "mlp.shared_expert.gate_proj"), int8(p + "mlp.shared_expert.up_proj")], rows, True)
         else:
