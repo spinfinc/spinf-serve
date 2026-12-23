@@ -11,11 +11,13 @@ Options are case-insensitive by default: each is read as the log-sum-exp of its 
 """
 
 import math
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from spinf_serve import extract as ex
+from spinf_serve import frames
 from spinf_serve.options import case_variants
 from spinf_serve.packer import GroupedTree, ReadPlan, build_grouped_tree, trie_branches
 from spinf_serve.protocol import (
@@ -88,9 +90,43 @@ class Compiled:
     detail: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
+_FRAME_RUN = re.compile(frames.MARK + "(.*?)" + frames.END)
+
+
 def _tok(tok, texts: list[str], special: bool) -> list[list[int]]:
-    """user text -> ids; special-token strings in the text (e.g. "<|image|>") stay text, so they can never pose as media"""
-    return tok(texts, add_special_tokens=special, split_special_tokens=True)["input_ids"] if texts else []
+    """user text -> ids; special-token strings in the text (e.g. "<|image|>") stay text, so they can never pose as media. A
+    special token the chat frame inserted (between frames.MARK and frames.END) is the tokenizer's token; the text around it is
+    tokenized apart, as the tokenizer itself splits text at a special token"""
+    if not texts:
+        return []
+    if not any(frames.MARK in t for t in texts):
+        return tok(texts, add_special_tokens=special, split_special_tokens=True)["input_ids"]
+    pieces: list[str] = []
+    plan: list[list[tuple[str, int]]] = []
+    for t in texts:
+        p: list[tuple[str, int]] = []
+        pos = 0
+        for m in _FRAME_RUN.finditer(t):
+            if m.start() > pos:
+                p.append(("t", len(pieces)))
+                pieces.append(t[pos : m.start()])
+            i = tok.convert_tokens_to_ids(m.group(1))
+            if not isinstance(i, int) or i == getattr(tok, "unk_token_id", None):
+                raise ValueError(f"the chat frame's {m.group(1)!r} is not a token of this tokenizer")
+            p.append(("s", i))
+            pos = m.end()
+        if pos < len(t):
+            p.append(("t", len(pieces)))
+            pieces.append(t[pos:])
+        plan.append(p)
+    enc = tok(pieces, add_special_tokens=False, split_special_tokens=True)["input_ids"] if pieces else []
+    out = []
+    for p in plan:
+        ids: list[int] = []
+        for kind, v in p:
+            ids += enc[v] if kind == "t" else [v]
+        out.append(ids)
+    return out
 
 
 def bos_ids(tok) -> list[int]:
@@ -304,7 +340,7 @@ def compile_request(
         ids_seen.add(inp.id)
         segs = content_segments(inp, f"inputs.{i}", lim)
         contents.append(_content(tok, frame.wrap_content(segs) if frame else segs, bos, media_ids, f"inputs.{i}"))
-    floor_prefix = bos + (_tok(tok, [frame.head], False)[0] if frame else [])
+    floor_prefix = bos + (_tok(tok, [frame.marked(frame.head)], False)[0] if frame else [])
 
     items: list[tuple[object, int, GroupedTree]] = []
     layout: list[list[tuple[QuerySpec, object, int]]] = []

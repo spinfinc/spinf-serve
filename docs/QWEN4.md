@@ -676,6 +676,17 @@ no hosted-API client can be expected to do. From 0.1.7 the engine applies the fr
 client-framed prompt sent to a framing engine would be framed twice. The model also answers to the hosted name `qwen4-35b-a3b-s`
 (manifest alias) from 0.1.7.
 
+**Corrected in 0.1.8: the frame's special tokens.** The compiler tokenizes every public text with the tokenizer's special tokens
+split (`split_special_tokens=True`: a caller's "<|image|>" or "<|im_end|>" can never pose as a media marker or a turn boundary),
+and in 0.1.7 the frame was concatenated into that text, so the model read `<|im_start|>` as six text tokens (`<`, `|`, `im`,
+`_start`, `|`, `>`), `<think>` as three, and a framed content cost 32 frame tokens instead of 18. A client-side frame sent
+through the public path had always read the same way, which is why the 0.1.7 check (engine frame == client frame) passed: both
+were spelled out. From 0.1.8 the frame marks its own special tokens (`frames.MARK` / `END` around each, stripped from user text
+first) and `compiler._tok` emits the tokenizer's ids for them, the text around them tokenized apart as the tokenizer itself does
+at a special token. The visible effects: a framed content costs ~14 fewer tokens, a generated reply ends at the model's
+`<|im_end|>` instead of spelling it out, and the public path's log-probs move (the raw path and the parity references do not).
+The task-level gate has not been re-run on the corrected frame.
+
 ## 14. Extraction and generation (0.1.8)
 
 The `{*}` `{n}` `{$}` slots and `generate` run on Qwen4 from 0.1.8 (`qwen4_decode.py`; the manifest's `capabilities` lists

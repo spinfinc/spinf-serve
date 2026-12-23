@@ -196,7 +196,7 @@ class Decoder(decode.Decoder):
             raise RuntimeError("qwen4: decoding runs the fast path's kernels (Qwen4Options.mode i8)")
         self.m = m
         tc = m.tc
-        G, Q, S = len(groups), self.Q, self.S
+        G, Q = len(groups), self.Q
         n = G * Q
         self.n = n
         self.gdn = _gdn_layers(m)

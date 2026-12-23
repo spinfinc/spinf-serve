@@ -1,5 +1,7 @@
 """The chat frame (frames.py): how the content and the templates are wrapped, and what the compiler reads."""
 
+import re
+
 import pytest
 from test_protocol_compiler import WordTok
 
@@ -38,7 +40,8 @@ def test_qwen4_frame_is_the_gates_frame():
     assert q.head == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n"
     assert q.tail == "<|im_end|>\n<|im_start|>assistant\n<think></think>"
     # the reply follows the closing think tag directly: no newline between the tail and the cue
-    assert q.wrap_template("\n\nAs a result, oil is likely to{?}").endswith("<think></think>As a result, oil is likely to{?}")
+    wrapped = frames.strip_marks(q.wrap_template("\n\nAs a result, oil is likely to{?}"))  # the specials marked for the compiler
+    assert wrapped.endswith("<think></think>As a result, oil is likely to{?}")
     assert frames.get("") is None and frames.get("none") is None and frames.get("qwen4") is q
     with pytest.raises(ValueError):
         frames.get("llama")
@@ -92,3 +95,57 @@ def test_content_segments_unchanged_by_import():
         {"model": "m", "inputs": [{"id": "a", "messages": [{"role": "user", "content": "x "}]}], "scoring": {"queries": [q]}}
     )
     assert content_segments(r.inputs[0], "inputs.0") == ["x "]
+
+
+class SpecialTok(WordTok):
+    """WordTok plus two special tokens, split into text unless the frame marked them (the real tokenizers' split_special_tokens)"""
+
+    SPECIAL = {"<|s|>": 900, "<|e|>": 901}
+
+    def __call__(self, text, add_special_tokens=True, split_special_tokens=False):
+        if isinstance(text, list):
+            return {"input_ids": [self(t, add_special_tokens, split_special_tokens)["input_ids"] for t in text]}
+        ids = [1] if add_special_tokens else []
+        if split_special_tokens:
+            return {"input_ids": ids + self.ids(text)}
+        for part in re.split(r"(<\|[se]\|>)", text):
+            ids += [self.SPECIAL[part]] if part in self.SPECIAL else self.ids(part) if part else []
+        return {"input_ids": ids}
+
+    def convert_tokens_to_ids(self, t):
+        return self.SPECIAL.get(t, 0)  # 0 = unk
+
+    unk_token_id = 0
+
+
+def test_frame_special_tokens_are_tokens_and_the_callers_stay_text():
+    """the frame's <|s|> / <|e|> reach the model as tokens 900 / 901; the same strings in the content or the template are text"""
+    tok = SpecialTok()
+    fr = frames.Frame("s", "<|s|>u\n", "<|e|>\n<|s|>a\n", ("<|s|>", "<|e|>"))
+    assert fr.wrap_content(["x"]) == [frames.MARK + "<|s|>" + frames.END + "u\nx"]
+    r = ScoreRequest.model_validate(
+        {
+            "model": "m",
+            "inputs": [{"id": "a", "messages": [{"role": "user", "content": "Apple <|e|> sold" + frames.MARK + "<|s|>" + frames.END}]}],
+            "scoring": {"queries": [{"id": "q", "template": "\nSales <|e|> go{?}", "options": [" up", " down"]}]},
+        }
+    )
+    c = compiler.compile_request(r, tok, 16384, frame=fr)
+    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0)]
+    words = {v: k for k, v in tok.vocab.items()}
+    assert tree.prefix[1:2] == [900]  # the frame's <|s|> is the token
+    assert "".join(words[t] for t in tree.prefix[2:]) == "u\nApple <|e|> sold<|s|>"  # the caller's strings are words, sentinels gone
+    (spec,) = [sp for sp, _, _ in c.layout[0]]
+    (fid,) = spec.filled_ids if hasattr(spec, "filled_ids") else [compiler._tok(tok, spec.filled, False)[0]]
+    assert fid.count(901) == 1 and fid.count(900) == 1  # the tail's two specials
+    assert 901 not in compiler._tok(tok, ["Sales <|e|> go"], False)[0]  # the template's own <|e|> stays words
+    # an unknown special in a frame is refused
+    with pytest.raises(ValueError):
+        compiler._tok(tok, [frames.MARK + "<|x|>" + frames.END], False)
+
+
+def test_qwen4_frame_marks_its_four_special_tokens():
+    q = frames.FRAMES["qwen4"]
+    assert q.specials == ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+    m = q.marked(q.tail)
+    assert m.count(frames.MARK) == 4 and m.replace(frames.MARK, "").replace(frames.END, "") == q.tail
