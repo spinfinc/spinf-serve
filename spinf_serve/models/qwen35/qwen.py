@@ -192,6 +192,13 @@ def tree_plan(
     nchild = np.bincount(prev[prev >= 0], minlength=T)
     ar = np.arange(T)
     start = real & ((prev != ar - 1) | (prev < 0) | (np.where(prev >= 0, nchild[np.maximum(prev, 0)], 0) > 1))
+    if keep is not None:
+        # a kept position's segment must END there: a single extraction branch laid out right after its prefix would otherwise
+        # share the prefix's segment, and the "final state" the decoder seeds from would be the state after the template, which
+        # the decoder then runs again (the template tokens read twice). The token after a kept position starts a new segment
+        for s in keep:
+            if real[s] and s + 1 < T and real[s + 1] and prev[s + 1] == s:
+                start[s + 1] = True
     # segments: a start, then real tokens that are not starts
     seg = np.full(T, -1, np.int64)
     sid = np.cumsum(start) - 1

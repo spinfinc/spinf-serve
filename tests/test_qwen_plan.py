@@ -188,3 +188,22 @@ def test_readout_logprobs_are_the_deciders_masked_softmax():
     ours = torch.softmax(lp[:, [7, 9]], -1)
     assert torch.allclose(ours, ref, atol=1e-3)
     assert math.isinf(float(lp[0, 1]))
+
+
+def test_a_kept_position_ends_its_segment():
+    """extraction: the prefix end's state is the state after the prefix, also when its one branch follows it in the stream"""
+    import numpy as np
+    import torch
+
+    from spinf_serve.models.qwen35.qwen import tree_plan
+
+    T = 33
+    prev = np.arange(-1, T - 1)  # one contiguous path: a 30-token prefix, then a 3-token template branch
+    real = np.ones(T, bool)
+    plan = tree_plan(prev, real, torch.device("cpu"), rows=T, keep=[29])
+    assert plan.n_segments == 2 and plan.seg_of_row[29] == 0 and plan.seg_of_row[30] == 1
+    assert plan.seg_level.tolist() == [0, 1] and plan.seg_slot[0] == 0  # the prefix segment keeps its state, the branch reads it
+    lv0, lv1 = plan.levels
+    assert lv0[0].cu_cpu.tolist() == [0, 30] and lv1[0].cu_cpu.tolist() == [0, 3] and lv1[0].h0_idx.tolist() == [0]
+    plain = tree_plan(prev, real, torch.device("cpu"), rows=T)  # scoring: one segment, nothing kept
+    assert plain.n_segments == 1 and plain.n_keep == [0]

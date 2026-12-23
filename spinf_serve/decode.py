@@ -17,6 +17,9 @@ from spinf_serve import extract as ex
 
 PAD_TOKEN = 0
 _CURRENT: list = [None]  # the decoder whose step is running (the attention interface reads its tensors)
+# tests / debugging: when a list, Decoder.run appends per step (step, {slot: row}, top-1 token id per row, its log-prob per row):
+# the distribution each slot decodes from (step 0: the scoring pass's log-probs after the template)
+TRACE: list | None = None
 
 
 @dataclass
@@ -69,6 +72,24 @@ class GroupKV:
 
 
 @_disable
+def _mm32(a, b):
+    """a [B, M, K] x b [B, K, N] of bf16 -> fp32 (fp32 accumulation, no rounding of the product): the attention's scores and
+    outputs round once, like the scoring passes' flash / flex kernels"""
+    import torch
+
+    if a.is_cuda and _OUT_DTYPE[0] is not False:
+        try:
+            out = torch.bmm(a, b, out_dtype=torch.float32)
+            _OUT_DTYPE[0] = True
+            return out
+        except TypeError:  # torch before bmm's out_dtype
+            _OUT_DTYPE[0] = False
+    return torch.bmm(a.float(), b.float())
+
+
+_OUT_DTYPE: list = [None]
+
+
 def _x_attention(module, query, key, value, attention_mask, scaling=None, sliding_window=None, softcap=None, **kw):
     """query [G, H, Q, d] -> [G, Q, H, d]: softmax over (the group's prefix | the slot's own template | the beam's own
     generated tokens), masked by ownership and, on sliding layers, the window"""
@@ -78,15 +99,19 @@ def _x_attention(module, query, key, value, attention_mask, scaling=None, slidin
     li = key[1]
     G, H, Q, hd = query.shape
     kp, vp = d.kp[li], d.vp[li]  # [G, h, Lp, d]
+    kt, vt, gk, gv = d.kt[li], d.vt[li], d.gk[li], d.gv[li]
     h = kp.shape[1]
     r = H // h
+    Lp, Lt, S, vd = kp.shape[2], kt.shape[2], gk.shape[3], vp.shape[3]
     q = query.reshape(G, h, r, Q, hd).to(kp.dtype)
     sc = scaling if scaling is not None else hd**-0.5
-    # scores in bf16 matmuls (fp32 accumulation), softmax in fp32; the generated range is always all S slots, masked to the
-    # tokens written so far (static shapes: the step is replayed from a CUDA graph)
-    sp = torch.einsum("ghrqd,ghkd->ghrqk", q, kp).float() * sc
-    st = torch.einsum("ghrqd,ghkd->ghrqk", q, d.kt[li]).float() * sc
-    sg = torch.einsum("ghrqd,ghqsd->ghrqs", q, d.gk[li]).float() * sc
+    # scores: bf16 products accumulated and kept in fp32, softmax in fp32; the generated range is always all S slots, masked to
+    # the tokens written so far (static shapes: the step is replayed from a CUDA graph)
+    qf = q.reshape(G * h, r * Q, hd)  # a kv head's r query heads x Q rows against its prefix / template keys
+    sp = _mm32(qf, kp.reshape(G * h, Lp, hd).transpose(1, 2)).reshape(G, h, r, Q, Lp) * sc
+    st = _mm32(qf, kt.reshape(G * h, Lt, hd).transpose(1, 2)).reshape(G, h, r, Q, Lt) * sc
+    qg = q.permute(0, 1, 3, 2, 4).reshape(G * h * Q, r, hd)  # a row's generated keys are its own: per (group, kv head, row)
+    sg = _mm32(qg, gk.reshape(G * h * Q, S, hd).transpose(1, 2)).reshape(G, h, Q, r, S).permute(0, 1, 3, 2, 4) * sc
     if softcap:
         sp, st, sg = (torch.tanh(x / softcap) * softcap for x in (sp, st, sg))
     sliding = sliding_window is not None
@@ -97,11 +122,12 @@ def _x_attention(module, query, key, value, attention_mask, scaling=None, slidin
     st = st.masked_fill(~mt[:, None, None], ninf)
     sg = sg.masked_fill(d.gen_idx > d.step_t, ninf)
     a = torch.softmax(torch.cat([sp, st, sg], -1), -1).to(vp.dtype)
-    Lp, Lt = sp.shape[-1], st.shape[-1]
-    out = torch.einsum("ghrqk,ghkd->ghrqd", a[..., :Lp], vp).float()
-    out += torch.einsum("ghrqk,ghkd->ghrqd", a[..., Lp : Lp + Lt], d.vt[li]).float()
-    out += torch.einsum("ghrqs,ghqsd->ghrqd", a[..., Lp + Lt :], d.gv[li]).float()
-    return out.reshape(G, H, Q, hd).transpose(1, 2).contiguous().to(query.dtype), None
+    ap = a[..., :Lp].reshape(G * h, r * Q, Lp)
+    at = a[..., Lp : Lp + Lt].reshape(G * h, r * Q, Lt)
+    ag = a[..., Lp + Lt :].permute(0, 1, 3, 2, 4).reshape(G * h * Q, r, S)
+    out = _mm32(ap, vp.reshape(G * h, Lp, vd)) + _mm32(at, vt.reshape(G * h, Lt, vd))
+    out = out.reshape(G, h, r, Q, vd) + _mm32(ag, gv.reshape(G * h * Q, S, vd)).reshape(G, h, Q, r, vd).permute(0, 1, 3, 2, 4)
+    return out.reshape(G, H, Q, vd).transpose(1, 2).contiguous().to(query.dtype), None
 
 
 class Decoder:
@@ -197,6 +223,9 @@ class Decoder:
         for step in range(self.S):
             self.step = step
             t0 = _t.perf_counter()
+            if TRACE is not None:
+                tv, ti = lp.max(-1)
+                TRACE.append((step, dict(row_of), ti.cpu().tolist(), tv.cpu().tolist()))
             # ends and candidates of every live beam (on the GPU per stop set / candidate set, then per prompt on the CPU)
             order = [(gi, j, p) for gi, j, p in prompts if live[p.key]]
             if not order:

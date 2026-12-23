@@ -119,7 +119,7 @@ class Qwen4MoeStack(Stack):
     image_scheme = "qwen"
     hybrid = True
     bidirectional_images = False
-    extraction = False  # no decoder yet: the service refuses extraction slots
+    extraction = False  # set by build: the fast path (mode i8) has a decoder (qwen4_decode), the bf16 reference path has none
 
     def __init__(self, options: Qwen4Options | None = None):
         self._options = options
@@ -139,11 +139,13 @@ class Qwen4MoeStack(Stack):
         from spinf_serve.models.qwen4moe.model import build_model
 
         self.options = self._options or Qwen4Options.parse(cfg.stack_options)
-        return build_model(cfg, model_dir, device, self.options)
+        model, tc = build_model(cfg, model_dir, device, self.options)
+        self.extraction = model.f is not None  # the decoder runs the fast path's kernels (qwen4_decode)
+        return model, tc
 
     def capture_bytes(self, model) -> tuple[int, int, int]:
         """K/V bytes per token over the attention layers; the recurrent rows per template token and the state per group of the
-        Gated DeltaNet layers (sizes only: extraction itself is not supported yet)"""
+        Gated DeltaNet layers"""
         tc = model.tc
         att = sum(1 for la in model.layers if la.kind != "linear_attention")
         rec = len(model.layers) - att
@@ -165,6 +167,12 @@ class Qwen4MoeStack(Stack):
         floor = sc.min_stream if sc.cfg.align_jobs else 0
         return min(b.length, max((R + BLOCK - 1) // BLOCK * BLOCK, floor))
 
+    @staticmethod
+    def x_keep(b) -> list[int] | None:
+        """stream positions whose recurrent state the extraction decoder needs (the prefix ends of jobs with extraction slots)"""
+        rows = [o.start + o.prefix_len - 1 for o in b.owners if o.xbranches]
+        return rows or None
+
     def plan(self, sc, b) -> None:
         """the host side of a batch, ahead of the GPU: the recurrent plan, the PLE rows and taps, the indexer's paths"""
         from spinf_serve.models.qwen4moe.ple import conv_taps
@@ -176,7 +184,9 @@ class Qwen4MoeStack(Stack):
         tc = model.tc
         real = b.art >= 0
         rows = self.compact_rows(sc, b)
-        b.plan = tree_plan(b.prev, real, sc.device, path=o.gdn_path, short=o.gdn_short, rows=rows, call_tokens=o.call_tokens)
+        b.plan = tree_plan(
+            b.prev, real, sc.device, path=o.gdn_path, short=o.gdn_short, rows=rows, keep=self.x_keep(b), call_tokens=o.call_tokens
+        )
         N = b.length
         real_idx = np.flatnonzero(real)
         R = len(real_idx)
@@ -303,5 +313,92 @@ class Qwen4MoeStack(Stack):
 
     @contextmanager
     def capture(self, sc, b, xo: list):
-        raise NotImplementedError("qwen4: extraction is not supported on this stack yet")
-        yield  # pragma: no cover
+        """the capture request of a batch's extraction ranges, on its TreePlan (TreePlan.cap, compact rows), filled by the model's
+        capture hooks (model.py: IndexedAttention.capture, gdn_tree, capture_pre, capture_ple): the K/V rows of the prefixes and
+        templates, the templates' recurrent rows, the pre-conv rows at each slot's conv taps, the prefixes' final states, the PLE
+        conv inputs along the last path tokens of each slot and, when a slot's visible length will pass the indexer's dense limit,
+        the indexer's raw keys of every range. pos0: per prompt key the position of the first generated token; tail: the last
+        ngram_size - 1 token ids of each slot's path (the n-gram hash of a generated token)"""
+        plan = b.plan
+        real = b.art >= 0
+        c_of = np.cumsum(real) - 1  # compact rows (the stack always runs compact rows)
+        tc = sc.model.tc
+        depth = (tc.ple_conv_kernel_size - 1) * tc.ngram_size
+        n_tail = tc.ngram_size - 1
+        limit = tc.indexer_dense_limit
+        ranges, tok, pre, state, ple, pos0, tail = [], [], [], [], [], {}, {}
+        need_ik = False
+        for o in xo:
+            pk = ("p", id(o))
+            ranges.append((int(c_of[o.start]), o.prefix_len, pk))
+            state.append((int(c_of[o.start + o.prefix_len - 1]), pk))
+            for bs, bl, pr in o.xbranches:
+                tk = ("t", pr.key)
+                r0 = int(c_of[bs]) if bl else 0
+                ranges.append((r0, bl, tk))
+                tok.append((r0, bl, tk))
+                end = bs + bl - 1  # the last token before the slot (the prefix end when the template is empty)
+                pre.append((int(c_of[end]), tk))
+                path = path_back(b.prev, end, depth)
+                ple.append((np.where(path >= 0, c_of[np.maximum(path, 0)], -1), tk))
+                tail[pr.key] = [int(b.ids[p]) if p >= 0 else tc.eos_token_id for p in path[-n_tail:]]
+                pos0[pr.key] = int(b.pos[end]) + 1
+                if o.prefix_len + bl + pr.max_tokens + 1 > limit:
+                    need_ik = True
+        out: dict = {"kv": {}, "gdn": {}, "pre": {}, "state": {}, "ple": {}, "ik": {}, "tail": tail}
+        plan.cap = {"ranges": ranges, "tok": tok, "pre": pre, "state": state, "ple": ple, "ik": list(ranges) if need_ik else [], "out": out}
+        try:
+            yield {"kv": out["kv"], "extra": out, "pos0": pos0}
+        finally:
+            plan.cap = None
+
+    def group_extra(self, sc, g, o, cap: dict, S: int) -> None:
+        """the owner's captures into its decode.Group: the prefix's recurrent states wait on the host (30 x 2 MiB fp32 per group;
+        the decoder copies them back), the per-template captures stay on the card"""
+        from spinf_serve.models.qwen4moe import qwen4_decode
+
+        extra, pos0 = cap["extra"], cap["pos0"]
+        states = extra["state"].pop(("p", id(o)))
+        g.extra = {
+            "state": {li: sc._to_host(t) for li, t in states.items()},
+            "tmpl": [
+                {
+                    "tok": extra["gdn"].pop(("t", pr.key), {}),
+                    "pre": extra["pre"].pop(("t", pr.key)),
+                    "ple": extra["ple"].pop(("t", pr.key), None),
+                    "ik": extra["ik"].pop(("t", pr.key), None),
+                    "tail": extra["tail"][pr.key],
+                }
+                for _, _, pr in o.xbranches
+            ],
+            "ik_prefix": extra["ik"].pop(("p", id(o)), None),
+            "pos0": [pos0[pr.key] for _, _, pr in o.xbranches],
+        }
+        g.extra_bytes = qwen4_decode.group_extra_bytes(sc.model, g, S)
+
+    def chunk_extra_bytes(self, model, groups: list) -> int:
+        from spinf_serve.models.qwen4moe import qwen4_decode
+
+        return qwen4_decode.chunk_extra_bytes(model, groups)
+
+    def sub_extra_bytes(self, model, sub) -> int:
+        from spinf_serve.models.qwen4moe import qwen4_decode
+
+        return qwen4_decode.group_extra_bytes(model, sub, max(p.max_tokens for p, *_ in sub.prompts) + 1)
+
+    def decoder(self, sc, chunk: list):
+        from spinf_serve.models.qwen4moe import qwen4_decode
+
+        return qwen4_decode.Decoder(sc, chunk)
+
+
+def path_back(prev: np.ndarray, end: int, depth: int) -> np.ndarray:
+    """the last `depth` stream positions of the path ending at `end` (inclusive), oldest first, -1 where the path is shorter"""
+    out = np.full(depth, -1, np.int64)
+    t = end
+    for i in range(depth):
+        if t < 0:
+            break
+        out[depth - 1 - i] = t
+        t = int(prev[t])
+    return out

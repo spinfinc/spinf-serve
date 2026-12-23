@@ -1,11 +1,11 @@
 # Qwen4-35B-A3B (MoE), our GPTQ copy: routed experts int4 (group 64), dense projections int8 (group 128), the PLE n-gram table fp8.
-# Served on one 24 GB card through the batch-invariant fast path of docs/QWEN4.md (options scoring only: no extraction slots, no
-# generation, no media). The checkpoint and its recipe: quantizations/qwen4-35b-a3b-int4 on the Hub repo.
+# Served on one 24 GB card through the batch-invariant fast path of docs/QWEN4.md; extraction slots and generation decode on the
+# same kernels (qwen4_decode); no media. The checkpoint and its recipe: quantizations/qwen4-35b-a3b-int4 on the Hub repo.
 id = "spinf/qwen4-35b-a3b-int4"
 name = "spinf Qwen4 35B-A3B"
 aliases = ["qwen4-35b-a3b-s"]   # the hosted service's name for this model (its small, int4 configuration)
 family = "qwen4moe"
-capabilities = ["score"]
+capabilities = ["score", "extract", "generate"]
 media = []
 # an instruction-tuned model that reads right only inside its chat template: the engine frames every public request (frames.py,
 # docs/QWEN4.md §13); SPINF_FRAME=none for a client that frames its own prompts

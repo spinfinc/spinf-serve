@@ -98,7 +98,7 @@ def test_the_family_is_detected_and_registered(tmp_path):
 
 def test_the_manifest_is_in_the_catalog():
     m = manifests.resolve("spinf/qwen4-35b-a3b-int4")
-    assert (m.family, m.status, m.capabilities, m.head) == ("qwen4moe", "available", ["score"], "lm_head")
+    assert (m.family, m.status, m.capabilities, m.head) == ("qwen4moe", "available", ["score", "extract", "generate"], "lm_head")
     assert m.source.format == "gptq-int4-g64-int8-g128" and m.source.repo == m.id
     assert m.source.revision == "268824cfecdd84bfd135a688c7649137343378ed"
     assert (m.limits.token_budget, m.limits.max_tokens, m.media) == (8192, 8192, [])

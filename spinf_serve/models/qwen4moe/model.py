@@ -185,11 +185,12 @@ class GatedDeltaNet(nn.Module):
             with section("gdn.in_proj"):
                 y = self.in_proj(x)  # [R, conv_dim + hv dv]
                 ba = rowgemm.linear(x, self.in_proj_ba.w)
+            capture_pre(plan, self.li, y[:, : self.conv_dim])
             with section("gdn.conv_norm"):
                 q, k, v = gdn_kernels.pre(y[:, : self.conv_dim], plan.conv, self.conv_wf, self.hk, self.hv, self.dk, self.dv)
                 beta, g = gdn_kernels.gates(ba, self.A_log, self.dt_bias, self.hv)
             with section("gdn.kernels"):
-                o = gdn_tree(q, k, v, g, beta, plan, rec_idx)
+                o = gdn_tree(q, k, v, g, beta, plan, rec_idx, self.li)
             with section("gdn.gate"):  # the gated norm and the out_proj's input quantization in one pass
                 x8, sx = gdn_kernels.post_q(o, y[:, self.conv_dim :], self.norm_w, self.eps)
             with section("gdn.out_proj"):
@@ -198,6 +199,7 @@ class GatedDeltaNet(nn.Module):
             qkv = self.in_proj_qkv(x)  # [R, conv_dim]
             z = self.in_proj_z(x)  # [R, hv dv]
             ba = self.in_proj_ba(x)  # [R, 2 hv]: b then a (one GEMM)
+        capture_pre(plan, self.li, qkv)
         with section("gdn.conv_norm"):
             ext = torch.cat([qkv, qkv.new_zeros(1, self.conv_dim)])  # index R: the zero row before a path starts
             y = None  # the conv, tap by tap in fp32 (taps 0..3 = 3 back .. itself; conv weight index j multiplies tap j)
@@ -215,7 +217,7 @@ class GatedDeltaNet(nn.Module):
             q = (q.float() * torch.rsqrt(q.float().pow(2).sum(-1, keepdim=True) + 1e-6)).to(x.dtype)
             k = (k.float() * torch.rsqrt(k.float().pow(2).sum(-1, keepdim=True) + 1e-6)).to(x.dtype)
         with section("gdn.kernels"):
-            o = gdn_tree(q, k, v, g, beta, plan, rec_idx)  # [R, hv, dv]
+            o = gdn_tree(q, k, v, g, beta, plan, rec_idx, self.li)  # [R, hv, dv]
         with section("gdn.gate"):
             of = o.float()
             of = of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -226,19 +228,42 @@ class GatedDeltaNet(nn.Module):
             return self.out_proj(of.to(x.dtype).reshape(R, -1))
 
 
-def gdn_tree(q, k, v, g, beta, plan, rec_idx: bool = True):
+def capture_pre(plan, li: int, pre) -> None:
+    """extraction (plan.cap, qwen4.Qwen4MoeStack.capture): the recurrent layer's pre-conv rows [R, conv_dim] at the 4 conv taps of
+    each requested row (its 3 path predecessors and itself) -> cap["out"]["pre"][key][li] [4, conv_dim]: the decoder's conv ring
+    starts from them. A no-op without a capture"""
+    cap = plan.cap
+    if cap is not None and cap["pre"]:
+        ext = torch.cat([pre, pre.new_zeros(1, pre.shape[1])])  # the conv's "none" index is a zero row
+        for row, key in cap["pre"]:
+            cap["out"]["pre"].setdefault(key, {})[li] = ext[plan.conv[row]].clone()
+
+
+def gdn_tree(q, k, v, g, beta, plan, rec_idx: bool = True, li: int = -1):
     """q, k [R, Hk, Dk] (l2-normalised), v [R, Hv, Dv], g [R, Hv] fp32, beta [R, Hv] -> [R, Hv, Dv]: the segments of the plan's
     levels, each from its parent's final state (qwen35's indexed path: gdn.recurrent for short segments, gdn.chunked for long
-    ones; states read and written by index)"""
+    ones; states read and written by index). plan.cap (extraction): the requested template rows' q k v g beta and the final
+    states of the requested rows' segments go to cap["out"] under the layer index li (as qwen35.gdn_indexed)"""
     from spinf_serve.models.qwen35 import gdn
 
     if plan.path != "indexed":
         raise RuntimeError("qwen4: the Gated DeltaNet runs the indexed tree path only (Qwen4Options.gdn_path)")
     scale = q.shape[-1] ** -0.5
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))  # the kernels index rows by stride: one layout for all
+    cap = plan.cap
+    want = []  # extraction: (level, slot, key) of the segments whose final state the decoder needs
+    if cap is not None:
+        for r0, n, key in cap["tok"]:
+            cap["out"]["gdn"].setdefault(key, {})[li] = tuple(t[r0 : r0 + n].clone() for t in (q, k, v, g, beta))
+        for row, key in cap["state"]:
+            sg = int(plan.seg_of_row[row])
+            lvl, slot = (int(plan.seg_level[sg]), int(plan.seg_slot[sg])) if sg >= 0 else (-1, -1)
+            if sg < 0 or slot < 0:
+                raise RuntimeError(f"qwen4: no kept state for row {row} (segment {sg}, slot {slot})")
+            want.append((lvl, slot, key))
     o = torch.zeros_like(v)
     prev_states = None
-    for calls, nk in zip(plan.levels, plan.n_keep, strict=True):
+    for d, (calls, nk) in enumerate(zip(plan.levels, plan.n_keep, strict=True)):
         states = q.new_empty((nk, v.shape[1], q.shape[-1], v.shape[-1]), dtype=torch.float32) if nk else None
         for c in calls:
             kw = dict(
@@ -256,6 +281,9 @@ def gdn_tree(q, k, v, g, beta, plan, rec_idx: bool = True):
             else:
                 out = gdn.recurrent(*a, scale, c.cu, len(c.cu_cpu) - 1, **kw)
             o.index_copy_(0, c.idx, out[0])
+        for lvl, slot, key in want:
+            if lvl == d:
+                cap["out"]["state"].setdefault(key, {})[li] = states[slot].clone()
         prev_states = states
     return o
 
@@ -282,6 +310,7 @@ class IndexedAttention(nn.Module):
                 y = self.qkv_proj(x)
             with section("attn.norm_rope"):
                 q, k, v, gate = f.attn_pre(y, cos, sin, self.q_norm_w, self.k_norm_w, self.h, self.hkv, self.d, self.eps)
+            self.capture(inp.plan, x, k, v, model)
             with section("attn.indexer"):
                 mask = self.dense_mask(inp, model) if inp.sel is None else self.selection_mask(x, cos, sin, inp, model)
             with section("attn.flex"):
@@ -299,16 +328,33 @@ class IndexedAttention(nn.Module):
             q = rms_norm(q, self.q_norm_w, self.eps)
             k = rms_norm(k, self.k_norm_w, self.eps)
             q, k = rope(q, cos, sin), rope(k, cos, sin)
+        q, k, v = q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None]
+        self.capture(inp.plan, x, k, v, model)
         with section("attn.indexer"):
             mask = self.dense_mask(inp, model) if inp.sel is None else self.selection_mask(x, cos, sin, inp, model)
         with section("attn.flex"):
-            o = tree_attention(
-                model.flex, q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None], mask, self.scale, inp.plan.sidx
-            )
+            o = tree_attention(model.flex, q, k, v, mask, self.scale, inp.plan.sidx)
         with section("attn.gate"):
             o = o[0].transpose(0, 1).reshape(R, -1) * torch.sigmoid(gate)
         with section("attn.out_proj"):
             return self.o_proj(o)
+
+    def capture(self, plan, x, k, v, model) -> None:
+        """extraction (plan.cap): the K / V rows [1, kv heads, n, d] of each requested range under this layer's index, and, when the
+        decoder will select keys (cap["ik"]: a slot whose visible length passes the indexer's dense limit), the indexer's raw key
+        of those rows ([n, D] bf16: the index_qk_proj's key columns of the block input x, the same GEMM as selection_mask)"""
+        cap = plan.cap
+        if cap is None:
+            return
+        for r0, n, key in cap["ranges"]:
+            cap["out"]["kv"].setdefault(key, {})[self.li] = (k[:, :, r0 : r0 + n].clone(), v[:, :, r0 : r0 + n].clone())
+        if cap["ik"]:
+            rows = torch.cat([torch.arange(r0, r0 + n, device=x.device) for r0, n, _ in cap["ik"]])
+            raw = fixed_rows_linear(x[rows], self.idx_w, model.rows)[:, self.ih * self.id :]
+            o = 0
+            for _, n, key in cap["ik"]:
+                cap["out"]["ik"].setdefault(key, {})[self.li] = raw[o : o + n].clone()
+                o += n
 
     @staticmethod
     def dense_mask(inp: Inputs, model):
@@ -512,6 +558,19 @@ class MoE(nn.Module):
             return out + sg * sh
 
 
+def capture_ple(plan, vn) -> None:
+    """extraction (plan.cap): the PLE conv's input rows [R, S H] (the gated value's norm) at the requested rows of each prompt
+    (cap["ple"]: [(rows [depth] int64 compact rows, -1 = none, key)], the template end's path predecessors oldest first) ->
+    cap["out"]["ple"][key] [depth, S H]: the decoder's PLE conv ring starts from them"""
+    cap = plan.cap
+    if cap is not None and cap["ple"]:
+        ext = torch.cat([vn, vn.new_zeros(1, vn.shape[1])])
+        R = vn.shape[0]
+        for rows, key in cap["ple"]:
+            idx = torch.as_tensor(rows, dtype=torch.int64, device=vn.device)
+            cap["out"]["ple"][key] = ext[torch.where(idx >= 0, idx, R)].clone()
+
+
 class Layer(nn.Module):
     def __init__(self, tc, li: int):
         super().__init__()
@@ -575,13 +634,20 @@ class Layer(nn.Module):
             x, inp.ple_emb, lin(inp.ple_emb, w["key_proj"]), lin(inp.ple_emb, w["value_proj"]), w["norm_key"], w["norm_query"],
             w["norm_conv"], model.tc.hc_count, self.eps,
         )  # fmt: skip
+        capture_ple(inp.plan, vn)
         return f.ple_conv(v, vn, w["conv1d"], inp.ple_taps)
 
     def forward(self, x, cos, sin, inp: Inputs, model):
         lin = lambda a, w: fixed_rows_linear(a, w, model.rows)  # noqa: E731
         if self.ple is not None:
             with section("ple"):
-                x = x + plemod.ple_forward(x, inp.ple_emb, self.ple, inp.ple_taps, self.hidden, self.eps, linear=lin)
+                w = self.ple
+                v, vn = plemod.ple_gate(
+                    x, inp.ple_emb, w["key_proj"], w["value_proj"], w["norm_key"], w["norm_query"], w["norm_conv"], self.hidden,
+                    self.eps, lin,
+                )  # fmt: skip
+                capture_ple(inp.plan, vn)
+                x = x + v + plemod.ple_conv(vn, w["conv1d"], inp.ple_taps)
         with section("hc.gated_residual"):
             h, inj = hc.gated_residual(
                 x, self.attn_norm_w, self.attn_down_w, self.attn_up_w, self.attn_inject_w, self.hidden, self.eps, lin
@@ -832,7 +898,9 @@ def build_model(cfg, model_dir: str, device, options):
     model._media = None
     model._options = options
     model._min_stream = 0  # fixed-row GEMMs: no floor needed for invariance
-    model._decode_budget_gib = model._decoder_budget_gib = model._capture_budget_gib = 0.5  # extraction is not supported yet
+    # extraction (qwen4_decode): the captures a stream may hold next to the forward's peak, the groups held for one decode, and a
+    # decoder chunk's working set. ~20 GB of weights on a 24 GB card leave little next to the forward's peak at budget 8192
+    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 0.5, 1.0
     model._load_s = time.perf_counter() - t0
     model._device_bytes = sum(t.numel() * t.element_size() for t in list(model.parameters()) + list(model.buffers()) if t.is_cuda)
     model._device_bytes += model._lm_weight.numel() * 2
