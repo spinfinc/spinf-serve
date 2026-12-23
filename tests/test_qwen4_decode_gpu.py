@@ -59,11 +59,35 @@ def traced(scorer, jobs):
         ex.gen_next = real
 
 
-def test_greedy_generation_matches_teacher_forced_scoring(scorer):
+def prefix_of(scorer, n: int) -> list[int]:
+    """a chat-framed prefix of exactly n tokens (filler trimmed to fit)"""
+    head = ids_of(scorer, HEAD)
+    tail = scorer.tok(TAIL, add_special_tokens=False)["input_ids"]
+    filler = scorer.tok(" ".join(["The committee reviewed the proposal and noted several points."] * 400), add_special_tokens=False)[
+        "input_ids"
+    ]
+    need = n - len(head) - len(tail)
+    assert 0 < need <= len(filler)
+    return head + filler[:need] + tail
+
+
+@pytest.mark.parametrize(
+    "P",
+    [
+        30,  # a short prompt: every step dense, the query block shared
+        251,  # with the 2-token template, 256 tokens visible at step 2: the pass's pad-free block, the slot's own query block
+        2048,  # the token's path index reaches the indexer's dense limit (2051) at step 1: selection from then on
+        2100,  # past the limit from the first step
+    ],
+)
+def test_greedy_generation_matches_teacher_forced_scoring(scorer, P):
+    """the decoder's step on token t equals the scoring pass's prediction after template + generated[:t]: the same kernels on
+    the same rows, the attention through the pass's flex kernel over the same key blocks (qwen4_decode docstring)"""
     from spinf_serve.extract import ExtractJob
 
-    prefix = ids_of(scorer, HEAD + "Write one sentence about the sea." + TAIL)
+    prefix = prefix_of(scorer, P)
     template = scorer.tok("The sea", add_special_tokens=False)["input_ids"]
+    assert len(template) == 2
     n_steps = 5
     found, trace = traced(scorer, [ExtractJob(prefix=prefix, media=[], prompts=[gen_prompt("g", template, n_steps)])])
     assert found["g"].gen and found["g"].gen[0][1] == "length"

@@ -30,8 +30,14 @@ the attention output is bit-identical, and so is everything after it (tests/test
 pass reproduces a generation's log-probs exactly; a 64-row query block or bf16 matmuls do not). The mask_mod reads per-chunk
 metadata from buffers kept on the model (kept across chunks: a new closure would recompile flex).
 
-Not yet: the indexer's selection in decoding (a slot whose visible length would pass the dense limit is refused: Decoder.__init__),
-CUDA graphs around the step.
+A slot whose visible length passes the indexer's dense limit selects its keys as the scoring pass does (IndexedAttention.
+selection_mask): the path's raw indexer keys (the prefix's and template's captured, a generated token's computed from its block
+input) pooled by `ratio` consecutive tokens, normed, rotated at the group's first position; the token's indexer queries score the
+groups, the top `top` plus the incomplete tail go into the mask's selection table for that slot and layer. The prefix's complete
+groups are pooled once per chunk. The scores of several slots run in one batched einsum where the pass runs one per path (a
+different GEMM shape may round a score's last bit differently: a near-tie at the 512th group could then pick another group).
+
+Not yet: CUDA graphs around the step.
 """
 
 import numpy as np
@@ -74,11 +80,22 @@ def _stream(model, groups: list[decode.Group], S: int):
     return base + n * rlen, n, rlen, off[:-1].astype(np.int64), roff.astype(np.int64)
 
 
-def _stream_bytes(model, N: int, n: int) -> int:
-    """the attention stream's memory: K and V per attention layer over N positions, the query block per slot, the selection table"""
+def _stream_bytes(model, N: int, n: int, groups=None, S: int = 0) -> int:
+    """the attention stream's memory: K and V per attention layer over N positions, the query blocks, the selection table; with
+    groups: the indexer's raw keys and pooled prefix keys when a slot can pass the dense limit"""
     att = _attn_layers(model)
     at = model.layers[att[0]].mixer
-    return len(att) * 2 * at.hkv * at.d * 2 * N + at.h * at.d * 2 * 128 * 2 * n + n * N
+    total = len(att) * 2 * at.hkv * at.d * 2 * N + at.h * at.d * 2 * 128 * 2 * n + n * N
+    if groups is not None and _sparse_possible(model, groups, S):
+        Pmax = max(g.P for g in groups)
+        own = max((T for g in groups for _, _, T, _ in g.prompts), default=0) + S
+        total += len(att) * (len(groups) * Pmax * at.id * 2 + n * own * at.id * 2 + len(groups) * (Pmax // at.ratio) * at.id * 2)
+    return total
+
+
+def _sparse_possible(model, groups, S: int) -> bool:
+    limit = model.tc.indexer_dense_limit
+    return any(limit < g.P + T + S for g in groups for _, _, T, _ in g.prompts)
 
 
 def group_extra_bytes(model, g: decode.Group, S: int) -> int:
@@ -94,7 +111,7 @@ def group_extra_bytes(model, g: decode.Group, S: int) -> int:
     ring = slots * n_g * 4 * la.conv_dim * 2
     ple = slots * (depth + 1) * SH * 2
     N, n, _, _, _ = _stream(model, [g], S)
-    return states + rows * per_row + ring + ple + _stream_bytes(model, N, n)
+    return states + rows * per_row + ring + ple + _stream_bytes(model, N, n, [g], S)
 
 
 def chunk_extra_bytes(model, groups: list[decode.Group]) -> int:
@@ -112,7 +129,7 @@ def chunk_extra_bytes(model, groups: list[decode.Group]) -> int:
     ring = n_g * n_slots * 4 * la.conv_dim * 2  # ring (3 rows) + pre_new
     ple = n_slots * (depth + 1) * SH * 2
     N, n, _, _, _ = _stream(model, groups, S)
-    return states + R * per_row + ring + ple + _stream_bytes(model, N, n)
+    return states + R * per_row + ring + ple + _stream_bytes(model, N, n, groups, S)
 
 
 def mask_buffers(model, N: int, n: int, device):
@@ -167,14 +184,6 @@ class Decoder(decode.Decoder):
         G, Q, S = len(groups), self.Q, self.S
         n = G * Q
         self.n = n
-        limit = tc.indexer_dense_limit
-        for g in groups:
-            for _, _, T, _ in g.prompts:
-                if limit < g.P + T + S:
-                    raise NotImplementedError(
-                        f"qwen4: a slot would see {g.P + T + S} tokens, past the indexer's dense limit ({limit}): the indexer's "
-                        f"selection is not decoded yet"
-                    )
         self.gdn = _gdn_layers(m)
         self.gdn_pos = {li: x for x, li in enumerate(self.gdn)}
         la0 = m.layers[self.gdn[0]].mixer
@@ -292,6 +301,8 @@ class Decoder(decode.Decoder):
             for t in (self.ks[li], self.vs[li]):
                 view = t[:, :, self.N - n * self.rlen :].reshape(t.shape[0], t.shape[1], n, self.rlen, t.shape[3])
                 view.copy_(view[:, :, pidx])
+            if self.sparse:
+                self.ik_own[li].copy_(self.ik_own[li][pidx])
         for t in (self.cq, self.ck, self.cv, self.cg, self.cb):
             gen = t[:, self.gen0 :].reshape(t.shape[0], n, S, -1)
             for x in range(gen.shape[0]):  # layer by layer: the gather's temporary is one layer's rows
@@ -536,10 +547,131 @@ class Decoder(decode.Decoder):
         self._masks: dict = {}
         self._mask_key = None
         self.qrow = None  # the slots' query rows this step (set by _mask)
+        self.dense = buf["dense"][:n]
+        self.table = buf["table"][:n, :N]
+        self.dense.fill_(True)
+        self._vis0 = torch.from_numpy(self._slot_vis0).to(dev)
+        self.limit = m.tc.indexer_dense_limit
+        self.sparse = _sparse_possible(m, groups, S)
+        if self.sparse:
+            self._init_indexer(groups, at, P, nf, tail, slot_g, slot_T, off, roff)
+
+    def _init_indexer(self, groups, at, P, nf, tail, slot_g, slot_T, off, roff) -> None:
+        """the indexer's state for slots that can pass the dense limit: per attention layer the prefixes' raw keys [G, Pmax, D]
+        and their complete groups pooled, normed and rotated [G, Pmax // ratio, D]; per slot the raw keys of its template and
+        generated tokens [n, Tmax + S, D] (the template's captured, the rest written by the steps); the path index -> stream
+        position mapping of each slot"""
+        import torch
+
+        from spinf_serve.models.qwen4moe.model import rms_norm, rope
+        from spinf_serve.packer import BLOCK
+
+        m, dev = self.m, self.sc.device
+        G, Q, S, n = len(groups), self.Q, self.S, self.n
+        D, ratio = at.id, at.ratio
+        dt = torch.bfloat16
+        Pmax = int(P.max())
+        self.own_len = int(slot_T.max()) + S
+        self.ik_pre, self.ik_own, self.kpre = {}, {}, {}
+        npre = P // ratio
+        self.npre_max = int(npre.max())
+        for li in self.att:
+            layer = m.layers[li].mixer
+            pre = torch.zeros((G, Pmax, D), dtype=dt, device=dev)
+            kp = torch.zeros((G, self.npre_max, D), dtype=dt, device=dev)
+            for gi, g in enumerate(groups):
+                raw = g.extra["ik_prefix"][li]  # [P, D]
+                pre[gi, : g.P] = raw
+                nb = int(npre[gi])
+                pooled = raw[: nb * ratio].reshape(nb, ratio, D).float().mean(1).to(raw.dtype)
+                fb = (torch.arange(nb, device=dev) * ratio).float()[:, None] * m.inv_freq[None]
+                eb = torch.cat([fb, fb], -1)
+                kp[gi, :nb] = rope(rms_norm(pooled, layer.idx_k_norm_w, layer.eps)[:, None], eb.cos().to(dt), eb.sin().to(dt))[:, 0]
+            own = torch.zeros((n, self.own_len, D), dtype=dt, device=dev)
+            for gi, g in enumerate(groups):
+                for j, (_, _, T, _) in enumerate(g.prompts):
+                    if T:
+                        own[gi * Q + j * ex.BEAM : gi * Q + (j + 1) * ex.BEAM, :T] = g.extra["tmpl"][j]["ik"][li]
+            self.ik_pre[li], self.ik_own[li], self.kpre[li] = pre, own, kp
+        self.slot_g_t = torch.from_numpy(slot_g).to(dev)
+        self.slot_P = torch.from_numpy(P[slot_g]).to(dev)
+        self.slot_npre = torch.from_numpy(npre[slot_g]).to(dev)
+        self.slot_F = torch.from_numpy(nf[slot_g] * BLOCK).to(dev)  # a slot's prefix positions below F are in the full blocks
+        self.slot_offg = torch.from_numpy(off[slot_g]).to(dev)
+        self.roff_t = torch.from_numpy(roff).to(dev)
+        self.own_rows = self.slot_T  # the own buffer's row of the token at step t is T + t
+        # the tail of a slot's path (from its first incomplete prefix group on): at most ratio - 1 prefix tokens + own_len
+        self.ntail = -(-(ratio - 1 + self.own_len) // ratio) * ratio
+        self.ar_tail = torch.arange(self.ntail, device=dev)
+        self.ar_n = torch.arange(n, device=dev)
+
+    def _select(self, at, li, h, cos, sin, sp) -> None:
+        """the indexer of layer li for the sparse slots sp (bool [n] on the host: the token's path index >= the dense limit): the
+        new tokens' raw keys into the own buffers (every slot), then per sparse slot the groups' scores, the top groups and the
+        incomplete tail into the selection table (stream positions)"""
+        import math
+
+        import torch
+
+        from spinf_serve.models.qwen4moe.model import fixed_rows_linear, rms_norm, rope
+
+        m = self.m
+        n, D, ratio, top = self.n, at.id, at.ratio, at.top
+        qk = fixed_rows_linear(h, at.idx_w, m.rows)
+        raw = qk[:, at.ih * D :]  # [n, D]
+        own = self.ik_own[li]
+        own[self.ar_n, self.own_rows + self.step_t] = raw
+        idx = torch.from_numpy(np.flatnonzero(sp)).to(self.sc.device)
+        ns = idx.shape[0]
+        iq = rms_norm(qk[:, : at.ih * D].reshape(n, at.ih, D), at.idx_q_norm_w, at.eps)
+        iq = rope(iq, cos, sin)[idx]  # [ns, ih, D]
+        vis = self._vis0[idx] + self.step_t + 1  # tokens on the path (the new one included)
+        g = self.slot_g_t[idx]
+        P, npre = self.slot_P[idx], self.slot_npre[idx]
+        # the tail of the path from the first incomplete prefix group: raw keys gathered from the prefix / own buffers
+        pi = npre[:, None] * ratio + self.ar_tail[None]  # [ns, ntail] path indices
+        in_pre = pi < P[:, None]
+        valid = pi < vis[:, None]
+        pre_rows = torch.where(in_pre & valid, pi, torch.zeros_like(pi))
+        own_rows = torch.where(~in_pre & valid, (pi - P[:, None]).clamp(min=0), torch.zeros_like(pi))
+        tail = torch.where(in_pre[..., None], self.ik_pre[li][g[:, None], pre_rows], own[idx[:, None], own_rows]) * valid[..., None]
+        nbt = self.ntail // ratio
+        pooled = tail.reshape(ns, nbt, ratio, D).float().mean(2).to(tail.dtype)  # [ns, nbt, D]
+        gb = npre[:, None] + torch.arange(nbt, device=pi.device)[None]  # the tail groups' ids
+        fb = (gb * ratio).float()[..., None] * m.inv_freq[None, None]
+        eb = torch.cat([fb, fb], -1).reshape(ns * nbt, -1)
+        kt = rope(rms_norm(pooled.reshape(ns * nbt, D), at.idx_k_norm_w, at.eps)[:, None], eb.cos().to(tail.dtype), eb.sin().to(tail.dtype))
+        kt = kt.reshape(ns, nbt, D)
+        kp = self.kpre[li][g]  # [ns, npre_max, D]
+        s_pre = torch.relu(torch.einsum("shd,sbd->shb", iq.float(), kp.float())).sum(1) / math.sqrt(D)
+        s_tail = torch.relu(torch.einsum("shd,sbd->shb", iq.float(), kt.float())).sum(1) / math.sqrt(D)
+        nb = vis // ratio  # complete groups, all visible to the new token
+        ar_pre = torch.arange(kp.shape[1], device=pi.device)[None]
+        s_pre = torch.where(ar_pre < npre[:, None], s_pre, -1.0)
+        s_tail = torch.where(gb < nb[:, None], s_tail, -1.0)
+        scores = torch.cat([s_pre, s_tail], 1)  # group ids ascending along the row: ties keep the earlier group
+        gids = torch.cat([ar_pre.expand(ns, -1), gb], 1)
+        order = torch.sort(scores, dim=1, descending=True, stable=True).indices[:, :top]
+        sel = gids.gather(1, order)  # [ns, top]
+        tok = (sel[..., None] * ratio + torch.arange(ratio, device=pi.device)).reshape(ns, -1)  # path indices
+        tail_tok = nb[:, None] * ratio + torch.arange(ratio, device=pi.device)[None]  # the incomplete tail
+        tail_ok = tail_tok < vis[:, None]
+        allp = torch.cat([tok, torch.where(tail_ok, tail_tok, tok[:, :1])], 1)  # a masked tail entry repeats a selected token
+        # path index -> stream position: the prefix's full blocks, else the slot's region
+        F = self.slot_F[idx][:, None]
+        pos = torch.where(allp < F, self.slot_offg[idx][:, None] + allp, self.roff_t[idx][:, None] + allp - F)
+        self.table[idx] = False
+        self.table[idx[:, None].expand_as(pos), pos] = True
 
     def _step_positions(self) -> None:
-        """the step's token positions in the stream (kq) from the step counter"""
+        """the step's token positions in the stream (kq) and the dense flags (the token's path index under the limit) from the
+        step counter; the host-side sparse set for _select"""
         self.kq.copy_((self.kq_base + self.step_t).to(self.kq.dtype))
+        if self.sparse:
+            self.dense.copy_(self._vis0 + self.step_t < self.limit)
+            self._sp = self._slot_vis0 + self.step >= self.limit
+        else:
+            self._sp = None
 
     def _mask(self):
         """the block mask of this step and the slots' query rows (module docstring): a group's slots in shared query blocks
@@ -554,7 +686,7 @@ class Decoder(decode.Decoder):
         step = self.step
         vis = self._slot_vis0 + step + 1
         last = (self._roff + self._slot_off_h + step) // BLOCK
-        alone = vis % BLOCK == 0
+        alone = (vis % BLOCK == 0) & (vis - 1 < self.limit)  # past the limit the pass makes every block partial (qwen4.plan)
         key = (tuple(last.tolist()), tuple(alone.tolist()))
         hit = self._masks.get(key)
         if hit is None:
@@ -614,6 +746,8 @@ class Decoder(decode.Decoder):
         ks, vs = self.ks[li], self.vs[li]
         ks.index_copy_(2, self.kq.long(), k.to(ks.dtype))
         vs.index_copy_(2, self.kq.long(), v.to(vs.dtype))
+        if self._sp is not None and self._sp.any():
+            self._select(at, li, h, cos, sin, self._sp)
         bm = self._mask()
         nq = bm.seq_lengths[0]
         qs = self.qs[:, :, :nq]
