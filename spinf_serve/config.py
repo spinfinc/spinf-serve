@@ -25,8 +25,9 @@ class EngineConfig:
     model_dir: str = ""
     # one of QUANTS; empty = auto for the card (models/gemma4.py auto_quant: fp8s where the card has fp8 and the model its scales)
     quant: str = ""
-    # the chat frame public requests are wrapped in (frames.py: `qwen4`); empty / none = prompts are read as sent. A manifest sets
-    # the model's (Qwen4 reads right only inside its chat template); `none` for a client that frames its own prompts
+    # the model's chat frame (frames.py: `qwen4`): a request says which of its queries are read inside it (Scoring.frame; by default
+    # the generated slots only). Empty / none = no frame: every query is read as sent and a request's `chat` is rejected (a
+    # client that frames its own prompts). A manifest sets the model's
     frame: str = ""
     # packed tokens per forward: 16k is the fastest for news-length content on a 4090
     token_budget: int = 16384

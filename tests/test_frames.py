@@ -3,12 +3,12 @@
 import re
 
 import pytest
-from test_protocol_compiler import WordTok
+from test_protocol_compiler import WordTok, fake_score_grouped
 
 from spinf_serve import compiler, frames
 from spinf_serve.config import EngineConfig
 from spinf_serve.manifests import catalog, resolve
-from spinf_serve.protocol import ScoreRequest, content_segments
+from spinf_serve.protocol import Rejected, ScoreRequest, content_segments
 
 # a word-token-friendly frame with the Qwen4 frame's shape (the real one's special tokens are single tokens for its tokenizer)
 F = frames.Frame("t", "SYS\nUSER\n", "\nEND\nASSISTANT\n")
@@ -64,10 +64,11 @@ def test_compiler_frames_content_templates_and_floors():
             "model": "m",
             "inputs": [{"id": "a", "messages": [{"role": "user", "content": "Apple sold more phones.\n"}]}],
             "scoring": {
+                "frame": "chat",  # every query inside the frame (the default, auto, frames the generated slots only: below)
                 "queries": [
                     {"id": "q", "template": "\n\nSales will go{?}", "options": [" up", " down"]},
                     {"id": "r", "template": "\nQuestion: good?\nAnswer:{?}", "options": [" yes", " no"], "empty_floor": True},
-                ]
+                ],
             },
         }
     )
@@ -75,17 +76,131 @@ def test_compiler_frames_content_templates_and_floors():
     (spec_q, _, _), (spec_r, _, _) = c.layout[0]
     assert spec_q.filled == ["\nEND\nASSISTANT\nSales will go"] and spec_r.filled == ["\nQuestion: good?\nEND\nASSISTANT\nAnswer:"]
     # the input's job reads head + content (stripped) once, then the two framed templates as branches
-    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0)]
+    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0, "t")]
     words = {v: k for k, v in tok.vocab.items()}
     prefix_text = "".join(words[t] for t in tree.prefix[1:])  # after <bos>
     assert prefix_text == "SYS\nUSER\nApple sold more phones."
     assert c.usage["content_tokens"] == len(tok.ids("SYS\nUSER\nApple sold more phones."))
     # the floor job: head + the framed template alone
-    [(_, _, floor)] = [it for it in c.items if it[0] == ("floor",)]
+    [(_, _, floor)] = [it for it in c.items if it[0] == ("floor", "t")]
     assert "".join(words[t] for t in floor.prefix[1:]) == "SYS\nUSER\n"
-    # without a frame nothing changes
-    c0 = compiler.compile_request(r, WordTok(), 16384)
-    assert c0.layout[0][0][0].filled == ["\n\nSales will go"]
+    # a model without a frame cannot read inside one
+    with pytest.raises(Rejected) as e:
+        compiler.compile_request(r, WordTok(), 16384)
+    assert e.value.code == "invalid_field" and e.value.param == "scoring.frame"
+    r0 = r.model_copy(update={"scoring": r.scoring.model_copy(update={"frame": "auto"})})
+    c0 = compiler.compile_request(r0, WordTok(), 16384)
+    assert c0.layout[0][0][0].filled == ["\n\nSales will go"] and c0.frame == ""
+    assert "frame" not in compiler.assemble(c0, r0, fake_score_grouped(c0.items))["results"][0]["queries"][0]
+
+
+def _words(tok, ids):
+    words = {v: k for k, v in tok.vocab.items()}
+    return "".join(words[t] for t in ids)
+
+
+def test_auto_frames_the_generated_slots_only():
+    """the default reading: scored and searched queries as sent (the base-model continuation), generated slots inside the frame;
+    an input with both is read once per prefix, its content counted for each; the floors follow their query's reading"""
+    tok = WordTok()
+    r = ScoreRequest.model_validate(
+        {
+            "model": "m",
+            "inputs": [{"id": "a", "messages": [{"role": "user", "content": "Apple sold more phones.\n"}]}],
+            "scoring": {
+                "queries": [
+                    {"id": "q", "template": "\n\nSales will go{?}", "options": [" up", " down"]},
+                    {"id": "x", "template": '\n\nThe company is "{*}"', "max_tokens": 4},
+                    {"id": "g", "template": "\n\nSummary: {*}", "generate": True, "max_tokens": 8},
+                ]
+            },
+        }
+    )
+    c = compiler.compile_request(r, tok, 16384, frame=F)
+    assert c.frame == "t"
+    sq, sx, sg = (sp for sp, _, _ in c.layout[0])  # the request's order is kept
+    assert (sq.q.id, sx.q.id, sg.q.id) == ("q", "x", "g")
+    assert (sq.frame, sx.frame, sg.frame) == ("", "", "t")
+    assert sq.filled == ["\n\nSales will go"] and sx.filled == ['\n\nThe company is "'] and sg.filled == ["\nEND\nASSISTANT\nSummary: "]
+    plain = [it for it in c.items if it[0] == ("in", 0)]
+    framed = [it for it in c.items if it[0] == ("in", 0, "t")]
+    assert len(plain) == 1 and len(framed) == 1
+    assert _words(tok, plain[0][2].prefix[1:]) == "Apple sold more phones.\n"  # as sent (no stripping outside the frame)
+    assert _words(tok, framed[0][2].prefix[1:]) == "SYS\nUSER\nApple sold more phones."
+    assert c.usage["content_tokens"] == len(tok.ids("Apple sold more phones.\n")) + len(tok.ids("SYS\nUSER\nApple sold more phones."))
+    # the scored query's floor is the plain one; no framed floor (the generated slot has none)
+    assert [it[0] for it in c.items if it[0][0] == "floor"] == [("floor",)]
+    assert ("\n\nSales will go", (" up", " down"), True, "") in c.floor_index
+    # the slots branch from their own reading's tree
+    assert [p.key for _, p in plain[0][2].xbranches] == [("x", 0, 1, 0)]
+    assert [p.key for _, p in framed[0][2].xbranches] == [("g", 0, 2, 0)] or [p.key for _, p in framed[0][2].xbranches] == [("x", 0, 2, 0)]
+    out = compiler.assemble(c, r, fake_score_grouped(c.items), {})["results"][0]["queries"]
+    assert [(q["id"], q["frame"]) for q in out] == [("q", "none"), ("x", "none"), ("g", "chat")]
+
+
+def test_frame_overrides_per_request_and_per_query():
+    tok = WordTok()
+    base = {
+        "model": "m",
+        "inputs": [{"id": "a", "messages": [{"role": "user", "content": "Apple sold more phones."}]}],
+        "scoring": {
+            "queries": [
+                {"id": "q", "template": "\n\nSales will go{?}", "options": [" up", " down"]},
+                {"id": "g", "template": "\n\nSummary: {*}", "generate": True, "max_tokens": 8},
+            ]
+        },
+    }
+    # none: nothing framed, the generated slot included; the query's own frame wins over the request's
+    r = ScoreRequest.model_validate({**base, "scoring": {**base["scoring"], "frame": "none"}})
+    c = compiler.compile_request(r, tok, 16384, frame=F)
+    assert [sp.frame for sp, _, _ in c.layout[0]] == ["", ""] and all(it[0] == ("in", 0) for it in c.items if it[0][0] == "in")
+    qs = [dict(base["scoring"]["queries"][0], frame="chat"), base["scoring"]["queries"][1]]
+    r = ScoreRequest.model_validate({**base, "scoring": {"queries": qs, "frame": "none"}})
+    c = compiler.compile_request(r, tok, 16384, frame=F)
+    assert [sp.frame for sp, _, _ in c.layout[0]] == ["t", ""]
+    assert [it[0] for it in c.items if it[0][0] == "floor"] == [("floor", "t")]
+    # chat for every query: one framed prefix, one tree
+    r = ScoreRequest.model_validate({**base, "scoring": {**base["scoring"], "frame": "chat"}})
+    c = compiler.compile_request(r, tok, 16384, frame=F)
+    assert [sp.frame for sp, _, _ in c.layout[0]] == ["t", "t"] and len([it for it in c.items if it[0][0] == "in"]) == 1
+    # a query asking for the frame on a model without one
+    r = ScoreRequest.model_validate({**base, "scoring": {"queries": qs}})
+    with pytest.raises(Rejected) as e:
+        compiler.compile_request(r, tok, 16384)
+    assert e.value.param == "scoring.queries.0.frame"
+    # a shared query read in two frames by two inputs has a spec per reading
+    two = {**base, "inputs": base["inputs"] + [{"id": "b", "messages": [{"role": "user", "content": "Mac margins fell."}], "queries": []}]}
+    two["inputs"][1]["queries"] = [dict(base["scoring"]["queries"][0], id="own", frame="chat")]
+    r = ScoreRequest.model_validate(two)
+    c = compiler.compile_request(r, tok, 16384, frame=F)
+    assert [[sp.frame for sp, _, _ in e] for e in c.layout] == [["", "t"], ["", "t", "t"]]
+
+
+def test_caller_sentinels_are_stripped_on_every_path():
+    """the frame's private-use sentinels in a caller's text are removed at validation: outside a frame too, where the compiler
+    would otherwise read them as a frame token"""
+    tok = SpecialTok()
+    m = frames.MARK + "<|s|>" + frames.END
+    r = ScoreRequest.model_validate(
+        {
+            "model": "m",
+            "inputs": [{"id": "a", "messages": [{"role": "user", "content": [{"type": "text", "text": "Apple " + m + " sold"}]}]}],
+            "scoring": {
+                "queries": [
+                    {"id": "q", "template": "\nSales " + m + " go{?}", "options": [" up" + m, " down"]},
+                    {"id": "p", "template": "\n{k} go{?}", "options": [" up"], "combinations": [{"k": "Sales" + m}]},
+                    {"id": "v", "template": "\n{k} go{?}", "options": [" up"], "combinations": "all", "values": {"k": ["Sales" + m]}},
+                ]
+            },
+        }
+    )
+    assert r.inputs[0].messages[0].content[0].text == "Apple <|s|> sold"
+    q, p, v = r.scoring.queries
+    assert q.template == "\nSales <|s|> go{?}" and q.options == [" up<|s|>", " down"]
+    assert p.combinations == [{"k": "Sales<|s|>"}] and v.values == {"k": ["Sales<|s|>"]}
+    c = compiler.compile_request(r, tok, 16384)
+    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0)]
+    assert 900 not in tree.prefix and 900 not in c.layout[0][0][0].filled_ids[0]
 
 
 def test_content_segments_unchanged_by_import():
@@ -127,11 +242,11 @@ def test_frame_special_tokens_are_tokens_and_the_callers_stay_text():
         {
             "model": "m",
             "inputs": [{"id": "a", "messages": [{"role": "user", "content": "Apple <|e|> sold" + frames.MARK + "<|s|>" + frames.END}]}],
-            "scoring": {"queries": [{"id": "q", "template": "\nSales <|e|> go{?}", "options": [" up", " down"]}]},
+            "scoring": {"frame": "chat", "queries": [{"id": "q", "template": "\nSales <|e|> go{?}", "options": [" up", " down"]}]},
         }
     )
     c = compiler.compile_request(r, tok, 16384, frame=fr)
-    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0)]
+    [(_, _, tree)] = [it for it in c.items if it[0] == ("in", 0, "s")]
     words = {v: k for k, v in tok.vocab.items()}
     assert tree.prefix[1:2] == [900]  # the frame's <|s|> is the token
     assert "".join(words[t] for t in tree.prefix[2:]) == "u\nApple <|e|> sold<|s|>"  # the caller's strings are words, sentinels gone

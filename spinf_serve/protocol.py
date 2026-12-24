@@ -8,7 +8,7 @@ it never depends on the caller). Token checks and template expansion are in comp
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from spinf_serve import extract as ex
 
@@ -21,6 +21,17 @@ SLOT = "{?}"
 # extraction slots (the model writes the answer): {*} text, ended by the template's text after the slot (e.g. a closing quote) or a
 # newline; {n} a number and {$} an amount, ended by the number grammar (spinf_serve.extract). Only {*} may have text after it.
 EXTRACT_SLOTS = {"{*}": "text", "{n}": "number", "{$}": "currency"}
+
+# the private-use sentinels around a special token the chat frame inserts (frames.py; compiler._tok turns the run into the token's
+# id). A caller's text is stripped of them at validation, so no text can pose as a frame token
+MARK, END = "\ue000", "\ue001"
+
+
+def strip_marks(text: str) -> str:
+    """a caller's text without the frame's sentinels"""
+    return text.replace(MARK, "").replace(END, "") if MARK in text or END in text else text
+
+
 MAX_EXTRACT_TOKENS = 64  # a searched slot's max_tokens (6 beams)
 MAX_GENERATE_TOKENS = 100  # a generated slot's: up to 100 decode steps
 MAX_EXTRACT_ANSWERS = 20
@@ -69,10 +80,20 @@ class ContentPart(BaseModel):
     input_audio: InputAudio | None = None
     video: Video | None = None
 
+    @field_validator("text")
+    @classmethod
+    def _plain(cls, v):
+        return strip_marks(v) if v else v
+
 
 class Message(BaseModel):
     role: str = "user"
     content: str | list[ContentPart]
+
+    @field_validator("content")
+    @classmethod
+    def _plain(cls, v):
+        return strip_marks(v) if isinstance(v, str) else v
 
 
 class Calibration(BaseModel):
@@ -117,6 +138,20 @@ class Query(BaseModel):
     calibration: Calibration | None = None
     # a text slot generated instead of searched: true (greedy) or the sampling settings (Generate)
     generate: bool | Generate | None = None
+    # the reading of this query on a model with a chat frame (frames.py): "chat" inside the frame, "none" as sent; None = the
+    # request's scoring.frame decides
+    frame: Literal["chat", "none"] | None = None
+
+    @field_validator("template", "options", "values", "combinations")
+    @classmethod
+    def _plain(cls, v):
+        if isinstance(v, str):
+            return strip_marks(v)
+        if isinstance(v, list):
+            return [strip_marks(x) if isinstance(x, str) else {k: strip_marks(w) for k, w in x.items()} for x in v]
+        if isinstance(v, dict):
+            return {k: [strip_marks(w) for w in ws] for k, ws in v.items()}
+        return v
 
     @model_validator(mode="after")
     def _max_tokens_cap(self):
@@ -144,6 +179,10 @@ class Scoring(BaseModel):
     queries: list[Query] = Field(default_factory=list)
     empty_floor: bool = True
     case_insensitive: bool = True
+    # which queries the model's chat frame wraps (a model without one reads every query as sent): auto = the generated slots only,
+    # the scored and searched queries read as sent, outside the chat template (the base-model reading: a cue is continued, not
+    # answered); chat = every query inside the frame; none = no query. queries[].frame overrides per query
+    frame: Literal["auto", "chat", "none"] = "auto"
 
 
 class Limits(BaseModel):

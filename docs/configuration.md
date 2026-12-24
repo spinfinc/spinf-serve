@@ -92,7 +92,7 @@ Three groups:
 | | `SPINF_PACKS_CACHE` | `~/.cache/spinf-serve/packs` | where GitHub pack sources are fetched to |
 | | `GITHUB_TOKEN` | | for pack sources in private GitHub repositories |
 | `--stack-options` | `SPINF_STACK_OPTIONS` | | research knobs of the model family as `key=value,key=value` (the Qwen stack's `QwenOptions`; none for Gemma); empty is the production configuration |
-| `--frame` | `SPINF_FRAME` | the manifest's | the chat frame public requests are wrapped in: `qwen4` (the content as the user turn, each template's cue line opening the assistant's reply; [QWEN4.md §13](QWEN4.md)), `none` for a client that frames its own prompts. Raw prompts (trusted callers, parity) are never framed |
+| `--frame` | `SPINF_FRAME` | the manifest's | the model's chat frame: `qwen4` (the content as the user turn, each template's cue line opening the assistant's reply; [QWEN4.md §13, §15](QWEN4.md)). A request chooses which queries it wraps (`scoring.frame`: `auto` = the generated slots only, `chat`, `none`; [scoring-api.md](scoring-api.md#fields)). `none` for a client that frames its own prompts: every query is read as sent and a request's `chat` is rejected. Raw prompts (trusted callers, parity) are never framed |
 | | `HF_TOKEN` | | a Hugging Face token: optional (the spinf model repositories are public); raises the Hub's download rate limits, needed for a private copy of your own |
 
 **Features**

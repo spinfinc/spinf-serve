@@ -55,6 +55,7 @@ class QuerySpec:
     starts: np.ndarray  # first variant of each option (variants are grouped by option, in option order)
     plan: ReadPlan
     floor: bool
+    frame: str = ""  # the frame this reading is inside ("" = as sent): a shared query has one spec per frame
 
 
 @dataclass(eq=False)
@@ -72,16 +73,17 @@ class ExtractSpec:
     max_tokens: int
     top_k: int
     gen: ex.Generate | None = None
+    frame: str = ""
 
 
 @dataclass
 class Compiled:
     items: list[tuple[object, int, GroupedTree]]
     layout: list[list[tuple["QuerySpec | ExtractSpec", object, int]]]  # per input, per query: (spec, job key, first prompt index)
-    floor_index: dict[tuple, int]  # floor key -> prompt index in the floor job
+    floor_index: dict[tuple, int]  # floor key -> prompt index in its frame's floor job
     usage: dict[str, int]
     processed_tokens: int = 0
-    floor_key: object = ("floor",)
+    frame: str = ""  # the model's chat frame ("" = none): the results then say which reading each query got
     warnings: list[dict] = field(default_factory=list)
     extract_jobs: list[ex.ExtractJob] = field(default_factory=list)
     # what the request asked for, per kind of work (the public usage blocks, plan §3.4): scoring {queries, combinations, options,
@@ -300,6 +302,11 @@ def _spec(
     return QuerySpec(q, param, combos, filled, filled_ids, extra, variants, np.array(starts, np.int64), plan, floor)
 
 
+def floor_key(fname: str) -> tuple:
+    """the job key of a frame's floor prompts"""
+    return ("floor",) if not fname else ("floor", fname)
+
+
 def compile_request(
     req: ScoreRequest,
     tok,
@@ -313,8 +320,10 @@ def compile_request(
     """max_tokens: the engine's largest single input (EngineConfig.max_tokens); a content over half the budget runs alone in its
     own stream (packer: solo) instead of being split and re-sent. pack_groups: the query groups of the call's packs: their templates
     are exempt from the caller's query limit and their query tokens are counted apart (usage.packs). frame: the model's chat frame
-    (frames.Frame, None = none): the content is wrapped as the user turn and every template's cue line opens the assistant turn;
-    the floor prompts get the same frame around the template alone. The frame's tokens count as content / floor tokens"""
+    (frames.Frame, None = the model has none). The request says which queries it wraps (Scoring.frame, Query.frame): inside the
+    frame the content is the user turn and the template's cue line opens the assistant turn; the floor prompts get the frame around
+    the template alone; the frame's tokens count as content / floor tokens. An input whose queries use both readings is read once
+    per reading (two prefixes), and its content tokens count for each"""
     max_tokens = max(budget, max_tokens or budget)
     sc = req.scoring
     lim = req.limits
@@ -323,30 +332,45 @@ def compile_request(
         if q.id in shared:
             raise Rejected("duplicate_id", f"query id {q.id!r} is used twice.", f"scoring.queries.{i}.id")
         shared[q.id] = (i, q)
-    specs: dict[int, QuerySpec | ExtractSpec] = {}  # id(Query) -> spec
+    specs: dict[tuple[int, str], QuerySpec | ExtractSpec] = {}  # (id(Query), frame name) -> spec
 
-    def spec_of(q: Query, param: str) -> "QuerySpec | ExtractSpec":
-        s = specs.get(id(q))
+    def frame_of(q: Query, param: str) -> str:
+        """the reading of a query: "" (as sent) or the model's frame"""
+        mode = q.frame or sc.frame
+        if mode == "auto":
+            mode = "chat" if q.generate and frame is not None else "none"
+        if mode == "none":
+            return ""
+        if frame is None:
+            where = f"{param}.frame" if q.frame else "scoring.frame"
+            raise Rejected("invalid_field", "this model has no chat frame: `frame` is `none` or `auto` here.", where)
+        return frame.name
+
+    def spec_of(q: Query, param: str, fname: str) -> "QuerySpec | ExtractSpec":
+        s = specs.get((id(q), fname))
         if s is None:
-            s = specs[id(q)] = _spec(tok, q, param, sc.case_insensitive, sc.empty_floor, lim, q.group in pack_groups, frame)
+            fr = frame if fname else None
+            s = specs[(id(q), fname)] = _spec(tok, q, param, sc.case_insensitive, sc.empty_floor, lim, q.group in pack_groups, fr)
+            s.frame = fname
         return s
 
     bos = bos_ids(tok)
     ids_seen = set()
-    contents: list[Content] = []
+    segments: list[list] = []
     for i, inp in enumerate(req.inputs):
         if inp.id in ids_seen:
             raise Rejected("duplicate_id", f"input id {inp.id!r} is used twice.", f"inputs.{i}.id")
         ids_seen.add(inp.id)
-        segs = content_segments(inp, f"inputs.{i}", lim)
-        contents.append(_content(tok, frame.wrap_content(segs) if frame else segs, bos, media_ids, f"inputs.{i}"))
-    floor_prefix = bos + (_tok(tok, [frame.marked(frame.head)], False)[0] if frame else [])
+        segments.append(content_segments(inp, f"inputs.{i}", lim))
+    floor_prefix = {"": bos}
+    if frame is not None:
+        floor_prefix[frame.name] = bos + _tok(tok, [frame.marked(frame.head)], False)[0]
 
     items: list[tuple[object, int, GroupedTree]] = []
     layout: list[list[tuple[QuerySpec, object, int]]] = []
     floor_index: dict[tuple, int] = {}
-    floor_suffix: list[list[int]] = []
-    floor_plans: list[ReadPlan] = []
+    floor_suffix: dict[str, list[list[int]]] = {}  # per frame
+    floor_plans: dict[str, list[ReadPlan]] = {}
     usage = {"content_tokens": 0, "text_tokens": 0, "query_tokens": 0, "floor_tokens": 0, **dict.fromkeys(MEDIA_USAGE, 0)}
     detail = {
         "scoring": dict.fromkeys(("queries", "combinations", "options", "prompts", "floor_prompts"), 0),
@@ -358,17 +382,6 @@ def compile_request(
     warnings: list[dict] = []
     for i, inp in enumerate(req.inputs):
         param = f"inputs.{i}"
-        ct = contents[i]
-        c_ids = ct.ids
-        n_content = len(c_ids) - len(bos)
-        if n_content > lim.max_content_tokens:
-            raise Rejected(
-                "content_too_long", f"content is {n_content:,} tokens; the limit for your account is {lim.max_content_tokens:,}.", param
-            )
-        usage["content_tokens"] += n_content
-        usage["text_tokens"] += n_content - ct.mcount["image_tokens"] - ct.mcount["video_tokens"] - ct.mcount["audio_tokens"]
-        for k, v in ct.mcount.items():
-            usage[k] += v
         chosen: list[tuple[Query, str]] = []
         if inp.query_ids is None:
             chosen = [(q, f"scoring.queries.{k}") for k, q in shared.values()]
@@ -385,131 +398,151 @@ def compile_request(
             chosen.append((q, f"{param}.queries.{k}"))
         if not chosen:
             raise Rejected("empty_queries", "this input has no queries to score.", param)
-        entries: list[tuple[QuerySpec | ExtractSpec, object, int]] = []
-        main_suffix: list[list[int]] = []
-        main_plans: list[ReadPlan] = []
-        x_branches: list[tuple[list[int], ex.ExtractPrompt]] = []
-        n_prompts = 0
-        specs_in: list[tuple[int, QuerySpec | ExtractSpec, bool]] = []
-        n_extract = 0
+        # the input's readings: the queries read as sent, then those inside the frame; each reading has its own prefix
+        readings: dict[str, list[tuple[int, Query, str]]] = {}
         for qi, (q, qparam) in enumerate(chosen):
-            s = spec_of(q, qparam)
-            n_prompts += len(s.combos)
-            if isinstance(s, ExtractSpec):
-                n_extract += len(s.combos)
-                if n_extract > lim.max_extractions_per_input:
-                    raise Rejected("too_many_extractions", f"over {lim.max_extractions_per_input} extraction slots for one input.", param)
-            if n_prompts > lim.max_prompts_per_input:
-                raise Rejected("too_many_prompts", f"over {lim.max_prompts_per_input:,} prompts for one input.", param)
-            longest = len(c_ids) + max(map(len, s.filled_ids)) + (s.max_tokens if isinstance(s, ExtractSpec) else lim.max_option_tokens)
-            if longest > max_tokens:
+            readings.setdefault(frame_of(q, qparam), []).append((qi, q, qparam))
+        entries: list[tuple[int, tuple[QuerySpec | ExtractSpec, object, int]]] = []
+        for fname in sorted(readings):
+            segs = segments[i]
+            ct = _content(tok, frame.wrap_content(segs) if fname else segs, bos, media_ids, param)
+            c_ids = ct.ids
+            n_content = len(c_ids) - len(bos)
+            if n_content > lim.max_content_tokens:
                 raise Rejected(
-                    "content_too_long", f"content and prompt are {longest:,} tokens; the engine's maximum is {max_tokens:,}.", param
+                    "content_too_long", f"content is {n_content:,} tokens; the limit for your account is {lim.max_content_tokens:,}.", param
                 )
-            # the join content | template: clean after media (a marker token); after text, checked on the text's end
-            tail = (ct.tail or "")[-256:]
-            clean = ct.tail is None or _tok(tok, [tail + s.filled[0]], False)[0] == _tok(tok, [tail], False)[0] + s.filled_ids[0]
-            clean = clean and not (isinstance(s, ExtractSpec) and not all(s.filled_ids))  # an empty template needs a branch
-            specs_in.append((qi, s, clean))
-        # a template that merges with the content's end: the content is cut at a clean point a few tokens before its end, and
-        # every prompt's branch starts with that short tail re-tokenized with its template (one tree; the rest read once)
-        prefix, tail_text = c_ids, None
-        if not all(c for _, _, c in specs_in) and ct.tail:
-            prefix, tail_text = _cut(tok, c_ids, ct)
-            if tail_text is None:  # no clean cut: the templates join the content at a token boundary, read once
-                warnings.append(
-                    {
-                        "code": "join_not_merged",
-                        "message": "the content's end and a template tokenize differently together than apart; the template was "
-                        "read after the content's own tokens.",
-                        "param": f"inputs.{i}",
-                    }
-                )
+            usage["content_tokens"] += n_content
+            usage["text_tokens"] += n_content - ct.mcount["image_tokens"] - ct.mcount["video_tokens"] - ct.mcount["audio_tokens"]
+            for k, v in ct.mcount.items():
+                usage[k] += v
+            key_in = ("in", i) if not fname else ("in", i, fname)
+            main_suffix: list[list[int]] = []
+            main_plans: list[ReadPlan] = []
+            n_prompts = 0
+            specs_in: list[tuple[int, QuerySpec | ExtractSpec, bool]] = []
+            n_extract = 0
+            for qi, q, qparam in readings[fname]:
+                s = spec_of(q, qparam, fname)
+                n_prompts += len(s.combos)
+                if isinstance(s, ExtractSpec):
+                    n_extract += len(s.combos)
+                    if n_extract > lim.max_extractions_per_input:
+                        msg = f"over {lim.max_extractions_per_input} extraction slots for one input."
+                        raise Rejected("too_many_extractions", msg, param)
+                if n_prompts > lim.max_prompts_per_input:
+                    raise Rejected("too_many_prompts", f"over {lim.max_prompts_per_input:,} prompts for one input.", param)
+                longest = len(c_ids) + max(map(len, s.filled_ids)) + (s.max_tokens if isinstance(s, ExtractSpec) else lim.max_option_tokens)
+                if longest > max_tokens:
+                    raise Rejected(
+                        "content_too_long", f"content and prompt are {longest:,} tokens; the engine's maximum is {max_tokens:,}.", param
+                    )
+                # the join content | template: clean after media (a marker token); after text, checked on the text's end
+                tail = (ct.tail or "")[-256:]
+                clean = ct.tail is None or _tok(tok, [tail + s.filled[0]], False)[0] == _tok(tok, [tail], False)[0] + s.filled_ids[0]
+                clean = clean and not (isinstance(s, ExtractSpec) and not all(s.filled_ids))  # an empty template needs a branch
+                specs_in.append((qi, s, clean))
+            # a template that merges with the content's end: the content is cut at a clean point a few tokens before its end, and
+            # every prompt's branch starts with that short tail re-tokenized with its template (one tree; the rest read once)
+            prefix, tail_text = c_ids, None
+            if not all(c for _, _, c in specs_in) and ct.tail:
+                prefix, tail_text = _cut(tok, c_ids, ct)
+                if tail_text is None:  # no clean cut: the templates join the content at a token boundary, read once
+                    warnings.append(
+                        {
+                            "code": "join_not_merged",
+                            "message": "the content's end and a template tokenize differently together than apart; the template was "
+                            "read after the content's own tokens.",
+                            "param": f"inputs.{i}",
+                        }
+                    )
 
-        def branch(s, k: int, tail_text=tail_text) -> list[int]:
-            return s.filled_ids[k] if tail_text is None else _tok(tok, [tail_text + s.filled[k]], False)[0]
+            def branch(s, k: int, tail_text=tail_text) -> list[int]:
+                return s.filled_ids[k] if tail_text is None else _tok(tok, [tail_text + s.filled[k]], False)[0]
 
-        # query groups (Query.group): the ungrouped queries first, then each named group in name order; the prompts are laid out
-        # group by group (entries keep the request's order and point at their prompts)
-        gname = {qi: (s.q.group or "") for qi, s, _ in specs_in}
-        order = sorted(specs_in, key=lambda e: (gname[e[0]] != "", gname[e[0]]))
-        groups: list[list] = []  # [name, first prompt index, n prompts, x_branches]
-        firsts: dict[int, int] = {}
-        for qi, s, _clean in order:
-            if not groups or groups[-1][0] != gname[qi]:
-                groups.append([gname[qi], len(main_suffix), 0, []])
-            g = groups[-1]
-            if isinstance(s, ExtractSpec):
-                for k in range(len(s.combos)):
-                    ids = branch(s, k)
-                    if ids and x_batched:
-                        g[3].append((ids, ex.ExtractPrompt(("x", i, qi, k), ids, s.kind, s.stop, s.max_tokens, s.gen)))
-                continue
-            firsts[qi] = len(main_suffix)
-            main_suffix += [branch(s, k) for k in range(len(s.combos))]
-            main_plans += [s.plan] * len(s.combos)
-            g[2] += len(s.combos)
-        x_branches = [x for g in groups for x in g[3]]
-        if x_branches and not prefix:  # no <bos> and no content: a branch would start the stream, with no prefix state to decode from
-            raise Rejected("unsupported_content", "an extraction slot needs some content before its template.", f"inputs.{i}")
-        for qi, s, _clean in specs_in:
-            if isinstance(s, ExtractSpec):
-                usage["query_tokens"] += sum(map(len, s.filled_ids))
-                dx = detail["extraction"]
-                dx["slots"] += len(s.combos)
-                dx[s.kind] += len(s.combos)
-                if s.gen is not None:
-                    dg = detail["generation"]
-                    dg["slots"] += len(s.combos)
-                    dg["sequences"] += len(s.combos) * s.gen.n
-                    dg["max_tokens"] = max(dg["max_tokens"], s.max_tokens)
-                entries.append((s, ("x", i, qi), 0))
-                for k in range(len(s.combos)):
-                    key = ("x", i, qi, k)
-                    ids = branch(s, k)
-                    if not (ids and x_batched):  # the reference path (x_batched false), or no tokens to branch on: its own read
-                        # of the whole prompt; otherwise a branch of the input's tree (above): read in its scoring pass, decoded after
-                        extract_jobs.append(
-                            ex.ExtractJob(prefix + ids, list(ct.media), [ex.ExtractPrompt(key, [], s.kind, s.stop, s.max_tokens, s.gen)])
-                        )
-                continue
-            qt = sum(map(len, s.filled_ids)) + s.option_extra * len(s.combos)
-            usage["query_tokens"] += qt
-            if s.q.group in pack_groups:
-                detail["packs"]["query_tokens"] += qt
-            ds = detail["scoring"]
-            ds["prompts"] += len(s.combos)
-            if not ds.get(("seen", id(s))):  # the distinct queries of the call: a shared one counts once
-                ds[("seen", id(s))] = 1
-                ds["queries"] += 1
-                ds["combinations"] += len(s.combos)
-                ds["options"] += len(s.q.options)
-            entries.append((s, ("in", i), firsts[qi]))
-            if s.floor:
-                opts = tuple(s.q.options)
-                for f, fids in zip(s.filled, s.filled_ids, strict=True):
-                    if not bos and not fids:  # a model without <bos> cannot read an option after nothing at all
-                        raise Rejected(
-                            "invalid_field",
-                            "the empty-floor read needs text before the slot on this model: add text to the template or set "
-                            "`empty_floor` false.",
-                            f"{qparam}.template",
-                        )
-                    fk = (f, opts, sc.case_insensitive)
-                    if fk not in floor_index:
-                        floor_index[fk] = len(floor_suffix)
-                        floor_suffix.append(fids)
-                        floor_plans.append(s.plan)
-                        usage["floor_tokens"] += len(fids) + s.option_extra
-                        detail["scoring"]["floor_prompts"] += 1
-        if main_suffix or x_branches:
-            gs = [(g[1], g[2], g[3], g[0] != "") for g in groups]
-            items += [
-                (("in", i), first, t) for first, t in _split_groups(prefix, main_suffix, main_plans, budget, ct.media, max_tokens, gs)
-            ]
-        layout.append(entries)
-    if floor_suffix:
-        items += [(("floor",), first, t) for first, t in _split(floor_prefix, floor_suffix, floor_plans, budget)]
+            # query groups (Query.group): the ungrouped queries first, then each named group in name order; the prompts are laid
+            # out group by group (entries keep the request's order and point at their prompts)
+            gname = {qi: (s.q.group or "") for qi, s, _ in specs_in}
+            order = sorted(specs_in, key=lambda e: (gname[e[0]] != "", gname[e[0]]))
+            groups: list[list] = []  # [name, first prompt index, n prompts, x_branches]
+            firsts: dict[int, int] = {}
+            for qi, s, _clean in order:
+                if not groups or groups[-1][0] != gname[qi]:
+                    groups.append([gname[qi], len(main_suffix), 0, []])
+                g = groups[-1]
+                if isinstance(s, ExtractSpec):
+                    for k in range(len(s.combos)):
+                        ids = branch(s, k)
+                        if ids and x_batched:
+                            g[3].append((ids, ex.ExtractPrompt(("x", i, qi, k), ids, s.kind, s.stop, s.max_tokens, s.gen)))
+                    continue
+                firsts[qi] = len(main_suffix)
+                main_suffix += [branch(s, k) for k in range(len(s.combos))]
+                main_plans += [s.plan] * len(s.combos)
+                g[2] += len(s.combos)
+            x_branches = [x for g in groups for x in g[3]]
+            if x_branches and not prefix:  # no <bos> and no content: a branch would start the stream, with no prefix state to decode from
+                raise Rejected("unsupported_content", "an extraction slot needs some content before its template.", f"inputs.{i}")
+            for qi, s, _clean in specs_in:
+                if isinstance(s, ExtractSpec):
+                    usage["query_tokens"] += sum(map(len, s.filled_ids))
+                    dx = detail["extraction"]
+                    dx["slots"] += len(s.combos)
+                    dx[s.kind] += len(s.combos)
+                    if s.gen is not None:
+                        dg = detail["generation"]
+                        dg["slots"] += len(s.combos)
+                        dg["sequences"] += len(s.combos) * s.gen.n
+                        dg["max_tokens"] = max(dg["max_tokens"], s.max_tokens)
+                    entries.append((qi, (s, ("x", i, qi), 0)))
+                    for k in range(len(s.combos)):
+                        key = ("x", i, qi, k)
+                        ids = branch(s, k)
+                        if not (ids and x_batched):  # the reference path (x_batched false), or no tokens to branch on: its own
+                            # read of the whole prompt; otherwise a branch of the input's tree (above): read in its scoring pass,
+                            # decoded after
+                            xp = ex.ExtractPrompt(key, [], s.kind, s.stop, s.max_tokens, s.gen)
+                            extract_jobs.append(ex.ExtractJob(prefix + ids, list(ct.media), [xp]))
+                    continue
+                qt = sum(map(len, s.filled_ids)) + s.option_extra * len(s.combos)
+                usage["query_tokens"] += qt
+                if s.q.group in pack_groups:
+                    detail["packs"]["query_tokens"] += qt
+                ds = detail["scoring"]
+                ds["prompts"] += len(s.combos)
+                if not ds.get(("seen", id(s))):  # the distinct queries of the call: a shared one counts once
+                    ds[("seen", id(s))] = 1
+                    ds["queries"] += 1
+                    ds["combinations"] += len(s.combos)
+                    ds["options"] += len(s.q.options)
+                entries.append((qi, (s, key_in, firsts[qi])))
+                if s.floor:
+                    opts = tuple(s.q.options)
+                    fsuf = floor_suffix.setdefault(fname, [])
+                    fpl = floor_plans.setdefault(fname, [])
+                    for f, fids in zip(s.filled, s.filled_ids, strict=True):
+                        if not bos and not fids:  # a model without <bos> cannot read an option after nothing at all
+                            raise Rejected(
+                                "invalid_field",
+                                "the empty-floor read needs text before the slot on this model: add text to the template or set "
+                                "`empty_floor` false.",
+                                f"{s.param}.template",
+                            )
+                        fk = (f, opts, sc.case_insensitive, fname)
+                        if fk not in floor_index:
+                            floor_index[fk] = len(fsuf)
+                            fsuf.append(fids)
+                            fpl.append(s.plan)
+                            usage["floor_tokens"] += len(fids) + s.option_extra
+                            detail["scoring"]["floor_prompts"] += 1
+            if main_suffix or x_branches:
+                gs = [(g[1], g[2], g[3], g[0] != "") for g in groups]
+                items += [
+                    (key_in, first, t) for first, t in _split_groups(prefix, main_suffix, main_plans, budget, ct.media, max_tokens, gs)
+                ]
+        layout.append([e for _, e in sorted(entries, key=lambda t: t[0])])
+    for fname, fsuf in floor_suffix.items():
+        items += [(floor_key(fname), first, t) for first, t in _split(floor_prefix[fname], fsuf, floor_plans[fname], budget)]
     processed = (
         sum(t.n_tokens for _, _, t in items)
         + sum(len(j.prefix) + sum(len(p.ids) for p in j.prompts) for j in extract_jobs)
@@ -523,7 +556,17 @@ def compile_request(
             None,
         )
     detail["scoring"] = {k: v for k, v in detail["scoring"].items() if isinstance(k, str)}
-    return Compiled(items, layout, floor_index, usage, processed, warnings=warnings, extract_jobs=extract_jobs, detail=detail)
+    return Compiled(
+        items,
+        layout,
+        floor_index,
+        usage,
+        processed,
+        frame=frame.name if frame is not None else "",
+        warnings=warnings,
+        extract_jobs=extract_jobs,
+        detail=detail,
+    )
 
 
 def _offsets(tok, text: str) -> list[int] | None:
@@ -650,27 +693,29 @@ def _tree(
 def assemble(c: Compiled, req: ScoreRequest, scores: dict[object, list[np.ndarray | None]], extracted: dict | None = None) -> dict:
     """grouped scores (per prompt, per variant log-probs) and extraction answers (per prompt key, extract.Found) -> the public
     results and warnings"""
-    floor_scores = scores.get(("floor",), [])
     results = []
     warnings = list(c.warnings)
     for i, entries in enumerate(c.layout):
         qres = []
         for s, key, first in entries:
+            # on a model with a chat frame, which reading the query got (Scoring.frame): inside it or as sent
+            reading = {"frame": "chat" if s.frame else "none"} if c.frame else {}
             if isinstance(s, ExtractSpec):
                 combos_out = []
                 for k, combo in enumerate(s.combos):
                     found = (extracted or {}).get(key + (k,)) or ex.Found()
                     combos_out.append({"values": combo, **ex.result(s.kind, found, s.top_k, s.q.calibration, s.gen)})
-                qres.append({"id": s.q.id, "kind": s.kind, **({"generate": True} if s.gen else {}), "combinations": combos_out})
+                qres.append({"id": s.q.id, "kind": s.kind, **({"generate": True} if s.gen else {}), **reading, "combinations": combos_out})
                 continue
             rows = scores[key]
+            floor_scores = scores.get(floor_key(s.frame), [])
             combos_out = []
             residuals = []
             for k, combo in enumerate(s.combos):
                 lp, p, res = _read(rows[first + k], s)
                 fp = fres = None
                 if s.floor:
-                    fk = (s.filled[k], tuple(s.q.options), req.scoring.case_insensitive)
+                    fk = (s.filled[k], tuple(s.q.options), req.scoring.case_insensitive, s.frame)
                     _, fp, fres = _read(floor_scores[c.floor_index[fk]], s)
                 residuals.append(res)
                 combos_out.append(
@@ -701,7 +746,7 @@ def assemble(c: Compiled, req: ScoreRequest, scores: dict[object, list[np.ndarra
                         "average: the template or the options probably do not fit.",
                     }
                 )
-            qres.append({"id": s.q.id, "combinations": combos_out})
+            qres.append({"id": s.q.id, **reading, "combinations": combos_out})
         results.append({"input_id": req.inputs[i].id, "queries": qres})
     return {"results": results, "warnings": warnings}
 

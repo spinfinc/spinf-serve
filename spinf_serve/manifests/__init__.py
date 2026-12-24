@@ -55,8 +55,8 @@ class Manifest(BaseModel):
     head: Literal["lm_head", "readout"] = "lm_head"
     capabilities: list[Literal["score", "extract", "generate"]] = Field(default_factory=lambda: ["score", "extract", "generate"])
     prompt_style: Literal["default", "decider"] = "default"
-    # the chat frame the engine wraps public requests in (frames.FRAMES; empty = none): a model that reads right only inside its
-    # chat template names it here, and EngineConfig.frame carries it (SPINF_FRAME=none turns it off)
+    # the model's chat frame (frames.FRAMES; empty = none): a model with a chat template names it here, and EngineConfig.frame
+    # carries it (SPINF_FRAME=none turns it off); a request chooses which queries are read inside it (protocol.Scoring.frame)
     frame: str = ""
     media: list[Literal["image", "audio", "video"]] = Field(default_factory=list)
     image: ImageSpec | None = None

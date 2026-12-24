@@ -685,7 +685,8 @@ were spelled out. From 0.1.8 the frame marks its own special tokens (`frames.MAR
 first) and `compiler._tok` emits the tokenizer's ids for them, the text around them tokenized apart as the tokenizer itself does
 at a special token. The visible effects: a framed content costs ~14 fewer tokens, a generated reply ends at the model's
 `<|im_end|>` instead of spelling it out, and the public path's log-probs move (the raw path and the parity references do not).
-The task-level gate has not been re-run on the corrected frame.
+The task-level gate has not been re-run on the corrected frame. How far the public path's log-probs moved, and what the
+engine does about it, is §15.
 
 ## 14. Extraction and generation (0.1.8)
 
@@ -757,3 +758,53 @@ them, ~15 % over) let a chunk hold 5 groups of 5 prompts at 1,500 tokens. The sa
 row caches padded to the longest prompt and 2 groups per chunk. What remains: the BEAM slots a `generate` slot does not use
 are computed anyway (as on the other stacks), the mask evaluation could read fewer tables, and the lm head runs in bf16 over the
 live rows only (1.3 ms).
+
+## 15. Two readings: inside the chat frame and as sent (0.1.9)
+
+The 0.1.8 correction (§13) turned out to move the public path's reads much more than a token count suggests, because the
+special tokens are the switch between two models. With `<|im_start|>` and `<|im_end|>` present as tokens the model is the
+assistant the chat fine-tuning made: it answers. With them absent (or spelled out as text, as every public request until 0.1.7
+had them) it is the base model it was trained from: it continues the document. The fine-tuning does not remove the second
+behaviour; the special tokens select the first, and nothing else does (the words `im_start`, `assistant` and `think` written as
+plain text in front of a long article leave the model in the continuation reading).
+
+The two readings give different log-probabilities to the same option words, and the difference is not noise:
+
+| cue after an article (raw path, the live engine) | as sent: ` rise` / ` fall` | inside the frame: ` rise` / ` fall` |
+|---|---|---|
+| OPEC+ raises output: "global oil supply is likely to" | -2.37 / -8.08 | -8.51 / -16.77 |
+| OPEC+ raises output: "the oil price is likely to" | -8.69 / -3.30 | -12.54 / -7.24 |
+| tankers seized in Hormuz: "the oil price is likely to" | -1.98 / -7.19 | -1.28 / -8.85 |
+| China refinery runs fall: "global oil supply is likely to" | -2.44 / -3.84 | -6.12 / -10.51 |
+
+As sent, the two words are natural next tokens (4-14 % of the next-token mass between them) and the log-odds is a reading of
+the article. Inside the frame the assistant wants to write a sentence ("increase in the near term", "face continued downward
+pressure": what a `generate` slot on the same cue returns), the two words take 0.1-0.4 % of the mass, and the log-odds is the
+difference of two unlikely tokens: the same sign most of the time, a wider spread. On a news index read with such cues, the
+0.1.8 reads agreed with the pre-0.1.8 reads of the same articles at an article-level correlation of 0.63 (median; article sd
+1.8 vs 1.4), i.e. as two different readers agree. Classification-style templates ("Question: ... Answer:" with the options
+listed) are what the chat reading was gated on (§10.5: the lab's raw path, inside the frame), and what the model card's numbers
+describe; continuation-style cues were never gated in either reading.
+
+From 0.1.9 the request chooses the reading, and the default follows the kind of work (`protocol.Scoring.frame`,
+[scoring-api.md](scoring-api.md#fields)):
+
+- `auto` (the default): the generated slots are read inside the frame (an answer wants the assistant; outside the frame a
+  generated continuation rambles on as the document would), the scored questions and the searched slots as sent;
+- `chat`: every query inside the frame (the 0.1.8 behaviour, the gated reading);
+- `none`: no query inside it;
+- `queries[].frame` (`chat` / `none`) overrides per query.
+
+The compiler builds one prefix per reading an input needs (`compile_request`: the readings of an input are the partitions of its
+queries by frame; the job keys `("in", i)` and `("in", i, "qwen4")`, the floor jobs `("floor",)` and `("floor", "qwen4")`), so an
+input with both a scored question and a generated slot is read twice and its content tokens count for each reading. Each query
+result carries `frame: "chat" | "none"`. A model without a frame (Gemma, Qwen3.8) reads everything as sent and rejects `chat`
+(`400 invalid_field`). The raw path (trusted callers' `prompts`), the parity references and the lab harness are untouched: a
+trusted caller frames its own prompts, or not. The system fingerprint changes with the release as always; the reading of a
+scored query under `auto` on Qwen4 changes from 0.1.8 (inside the frame) to 0.1.9 (as sent), which is the point: callers who
+want 0.1.8's reads send `scoring.frame: "chat"`.
+
+The caller's text can never carry the frame's sentinels (`protocol.MARK` / `END`, which `compiler._tok` turns into special-token
+ids): from 0.1.9 they are stripped at validation from message text, templates, options and combination values, on every model
+(until 0.1.8 only a framed path stripped them, and a model without a frame would have refused such a text with a 500).
+

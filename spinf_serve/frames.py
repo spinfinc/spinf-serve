@@ -1,13 +1,20 @@
-"""Chat frames: the engine wraps public requests in a model's chat template when the model reads right only inside it.
+"""Chat frames: the engine can wrap a public request's prompts in a model's chat template.
 
-Qwen4 is such a model (docs/QWEN4.md §13): outside its chat template the options' log-probabilities are not those the gates
-measured. Its frame puts a system line that turns reasoning off, the content as the user turn, an empty think block, and reads the
-options as the first tokens of the assistant's reply, after the template's cue line (the "prefill" frame of the gates: the text
-after the template's last newline, up to the slot, opens the assistant turn; the lines before it close the user turn with the
-content). The empty-floor prompt is the same frame around the template alone. Raw prompts (the trusted score path, the parity
-fixtures) are not framed: a trusted caller frames its own prompts.
+Qwen4 has one (docs/QWEN4.md §13, §15). Its frame puts a system line that turns reasoning off, the content as the user turn, an
+empty think block, and reads the options as the first tokens of the assistant's reply, after the template's cue line (the
+"prefill" frame of the gates: the text after the template's last newline, up to the slot, opens the assistant turn; the lines
+before it close the user turn with the content). The empty-floor prompt is the same frame around the template alone. Raw prompts
+(the trusted score path, the parity fixtures) are not framed: a trusted caller frames its own prompts.
 
-A manifest names its frame (`frame = "qwen4"`); SPINF_FRAME / --frame override it (`none` for a client that frames itself).
+Inside the frame the model answers as an assistant; outside it (the special tokens absent) it continues the text as the base model
+it was trained from. The two readings differ (§15): a cue such as "the price is likely to" is continued with " rise" or " fall"
+outside the frame, while inside it the assistant writes a sentence and the two words are unlikely first tokens. The request
+chooses (protocol.Scoring.frame): `auto` (the default) frames the generated slots, whose answers want the assistant, and reads the
+scored and searched queries as sent; `chat` and `none` force one reading for every query; queries[].frame overrides per query.
+The gates of the model card were measured inside the frame (the lab's raw path).
+
+A manifest names the model's frame (`frame = "qwen4"`); SPINF_FRAME / --frame override it (`none`: the model has no frame for
+the server, every query is read as sent and a request's `chat` is rejected).
 
 The frame's special tokens (`<|im_start|>`, `<think>`, ...) must reach the model as its special tokens, while the same strings in
 a caller's content or template stay text (the compiler tokenizes user text with the special tokens split, so that no text can
@@ -17,14 +24,7 @@ sentinels MARK ... END, which compiler._tok turns into the token's id; the senti
 
 from dataclasses import dataclass
 
-from spinf_serve.protocol import EXTRACT_SLOTS, SLOT, _find_slot
-
-MARK, END = "\ue000", "\ue001"  # around a special token the frame inserts (compiler._tok)
-
-
-def strip_marks(text: str) -> str:
-    """user text: no sentinels of its own"""
-    return text.replace(MARK, "").replace(END, "") if MARK in text or END in text else text
+from spinf_serve.protocol import END, EXTRACT_SLOTS, MARK, SLOT, _find_slot, strip_marks  # noqa: F401 (MARK, END: the sentinels)
 
 
 @dataclass(frozen=True)
