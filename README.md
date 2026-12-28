@@ -151,7 +151,8 @@ a supported architecture family runs by its path, quantized at load time.
 
 [docs/](docs/README.md): [quickstart](docs/quickstart.md), [examples](docs/examples.md), [scoring API](docs/scoring-api.md),
 [configuration](docs/configuration.md), [writing questions](docs/writing-questions.md), [calibration](docs/calibration.md),
-[prompt packs](docs/prompt-packs.md), [FAQ](docs/faq.md); the [guides](docs/guides/index.md) (decision models,
+[prompt packs](docs/prompt-packs.md), [probe](docs/probe.md) (every feature and the limits of a running server),
+[FAQ](docs/faq.md); the [guides](docs/guides/index.md) (decision models,
 probabilities you can act on, few-shot classification, sentiment, survey coding, moderation, intent routing); and the
 engineering documents on how the engine works ([architecture](docs/ARCHITECTURE.md),
 [batch invariance](docs/BATCH_INVARIANCE.md), [precision](docs/PRECISION.md), [the Qwen stack](docs/QWEN.md),

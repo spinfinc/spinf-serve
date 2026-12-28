@@ -18,6 +18,8 @@ switching between the two is a base URL and a key.
 - [Writing questions](writing-questions.md): content labels, answer lists, a few labelled examples, iterating on your data.
 - [Calibration](calibration.md): how to use `p`, `residual` and `floor_p`.
 - [Prompt packs](prompt-packs.md): ready-made question sets from this and other repositories, in the same call as yours.
+- [Probe](probe.md): check every feature of a running server and measure a deployment's limits (content length, inputs
+  per call, extraction slots, generation, concurrency) with `spinf-serve probe`.
 - [FAQ](faq.md).
 
 ## Guides

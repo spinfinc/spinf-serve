@@ -167,12 +167,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("packs", help="prompt packs: validate a repository, list what a server enables", add_help=False)
     sub.add_parser("parity", help="the GPU parity run against a recorded reference", add_help=False)
     sub.add_parser("calibrate", help="calibrate the fp8s activation scales of a checkpoint", add_help=False)
-    if argv and argv[0] in ("packs", "parity", "calibrate"):
+    sub.add_parser("probe", help="check every feature of a running server and sweep its limits (docs/probe.md)", add_help=False)
+    if argv and argv[0] in ("packs", "parity", "calibrate", "probe"):
         rest = argv[1:]
         if argv[0] == "packs":
             from spinf_serve.packs.__main__ import main as packs_main
 
             return packs_main(rest)
+        if argv[0] == "probe":
+            from spinf_serve.probe import main as probe_main
+
+            return probe_main(rest)
         if argv[0] == "parity":
             from spinf_serve.__main__ import main as parity_main
 
