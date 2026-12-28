@@ -904,8 +904,11 @@ def build_model(cfg, model_dir: str, device, options):
     # after the forward's activations are freed; the held captures themselves are small). A step's cost grows slowly with the
     # chunk (the expert weights are read once per step: 47 ms at 60 slots, 60 ms at 150 on 1,500-token prefixes), so a chunk
     # holds as many groups as the card allows: 5 groups of 5 prompts at 1,500 tokens, peak 20.8 GiB at budget 8192 (21.9 at
-    # 3,000 tokens)
-    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 3.0, 3.5
+    # 3,000 tokens). The card has ~3.3 GiB above the 18.8 GiB idle footprint once the allocator's reserve and the CUDA context
+    # are counted (2026-12-28: 23.35 GiB in use at 22.28 allocated), and the held captures stay next to the chunk that decodes:
+    # the hold stops at 1 GiB (it sits next to the next forward's peak, ~2 GiB over idle at budget 8192) and a chunk plus what
+    # still waits stays under 3 GiB (Scorer._x_chunks)
+    model._capture_budget_gib, model._decode_budget_gib, model._decoder_budget_gib = 0.5, 1.0, 3.0
     model._load_s = time.perf_counter() - t0
     model._device_bytes = sum(t.numel() * t.element_size() for t in list(model.parameters()) + list(model.buffers()) if t.is_cuda)
     model._device_bytes += model._lm_weight.numel() * 2

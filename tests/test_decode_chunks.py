@@ -45,7 +45,9 @@ def test_groups_under_the_budget_decode_together():
     assert [len(c) for c in chunks] == [3]
     s.cfg.decoder_budget_gib = 2.5 * MIB / 2**30
     chunks = list(s._x_chunks(list(gs)))
-    assert [len(c) for c in chunks] == [2, 1]
+    # the captures of the groups still waiting stay alive next to a chunk: the first group decodes alone (two would be 2.5 MiB
+    # next to the third's 1.26), then the other two together (nothing waits)
+    assert [len(c) for c in chunks] == [1, 2]
 
 
 def test_a_chunk_costs_what_the_padded_decoder_allocates():
@@ -64,6 +66,19 @@ def test_a_chunk_costs_what_the_padded_decoder_allocates():
     s.cfg.decoder_budget_gib = (own + 3 * 42 * 1024 + 1024) / 2**30  # the sum fits, the padded chunk does not
     chunks = list(s._x_chunks([searched, generated]))
     assert [[len(g.prompts) for g in c] for c in chunks] == [[5], [2]]
+
+
+def test_waiting_captures_and_a_reserve_count_against_the_chunk():
+    """the 2026-12-28 Qwen4 out-of-memory: 2.8 GiB of captures held, a chunk of 4 groups estimated at 2.9 GiB (under the 3.5 GiB
+    budget) decoded next to the other groups' captures and the card ran out. A chunk now fits the budget together with what
+    still waits, and with a reserve for a forward's captures still to be collected"""
+    s = Stub()
+    gs = [group(1000, 2, 16) for _ in range(4)]  # ~1.26 MiB each
+    s.cfg.decoder_budget_gib = 4 * MIB / 2**30  # three fit a chunk alone (3.8 MiB): next to the waiting captures they do not
+    assert s._x_chunk_bytes(gs[:3]) < 4 * MIB
+    assert [len(c) for c in s._x_chunks(list(gs))] == [1, 3]  # the first alone (2.5 next to 2.5 waiting), then the rest
+    assert [len(c) for c in s._x_chunks(list(gs), reserve=2 * MIB)] == [1, 1, 1, 1]  # 2 MiB left: one group at a time
+    assert [sum(len(g.prompts) for g in c) for c in s._x_chunks(list(gs), reserve=2 * MIB)] == [2, 2, 2, 2]  # no split
 
 
 def test_the_lm_head_transient_counts_against_the_decoder_budget():

@@ -8,6 +8,7 @@ Origin: spinf's internal scorer (torchscore.py: Scorer, flex stream path, single
 """
 
 import copy
+import logging
 import math
 import queue
 import threading
@@ -24,6 +25,8 @@ from spinf_serve.media import Image
 from spinf_serve.models.base import compile_options
 from spinf_serve.packer import BLOCK, Batch, GroupedTree, Packer, Tree, block_tables, split_trees
 from spinf_serve.weights import find_weights
+
+log = logging.getLogger(__name__)
 
 MEDIA_CACHE_GIB = 0.5  # media embeddings kept for a call (Scorer._media_embeds)
 
@@ -778,6 +781,9 @@ class Scorer:
         from spinf_serve import decode
 
         budget = (getattr(self.model, "_decode_budget_gib", None) or self.cfg.decode_budget_gib) * 2**30
+        # a flush here runs next to this forward's captures still to be collected (under the capture budget): the chunks leave
+        # room for them
+        reserve = int((getattr(self.model, "_capture_budget_gib", None) or self.cfg.capture_budget_gib) * 2**30)
         kv = cap["kv"]
         k = 0
         for o in owners:
@@ -794,16 +800,18 @@ class Scorer:
                 }
             need = decode.group_bytes(g, self._x_per_tok, S)
             if self._x_pending and self._x_used + need > budget:
-                self._x_flush()
+                self._x_flush(reserve)
             self._x_pending.append(g)
             self._x_used += need
         if self._x_used > budget:  # over on its own (a long prefix): decode now rather than next to the next forward's peak
-            self._x_flush()
+            self._x_flush(reserve)
 
-    def _x_flush(self) -> None:
+    def _x_flush(self, reserve: int = 0) -> None:
         """decode the held groups (decode.Decoder) -> self.x_found, in chunks whose decoder working set (the K/V and, on the hybrid,
-        the recurrent rows of every slot's BEAM sequences over max_tokens steps: decode.group_bytes) stays under
-        EngineConfig.decoder_budget_gib; a group with more slots than fit is decoded in runs of its prompts (_x_split)"""
+        the recurrent rows of every slot's BEAM sequences over max_tokens steps: decode.group_bytes) plus the captures of the
+        groups still waiting for a later chunk stays under EngineConfig.decoder_budget_gib less `reserve` (bytes alive next to the
+        decode: a forward's captures still to be collected); a group with more slots than fit is decoded in runs of its prompts
+        (_x_split)"""
         import time as _t
 
         from spinf_serve import decode
@@ -812,12 +820,43 @@ class Scorer:
             return
         t0 = _t.perf_counter()
         decode.register()
-        groups, self._x_pending, self._x_used = self._x_pending, [], 0
-        for chunk in self._x_chunks(groups):
+        groups, self._x_pending, held = self._x_pending, [], self._x_used
+        self._x_used = 0
+        torch = self.torch
+        debug = log.isEnabledFor(logging.DEBUG)
+        for chunk in self._x_chunks(groups, reserve):
+            if debug:
+                est = self._x_chunk_bytes(chunk)
+                kv = decode.chunk_bytes(chunk, self._x_per_tok)
+                extra = self.stack.chunk_extra_bytes(self.model, chunk)
+                lm = decode.lm_bytes(chunk, self.vocab_n, self.cfg.lm_rows)
+                torch.cuda.synchronize(self.device)
+                a0 = torch.cuda.memory_allocated(self.device)
+                torch.cuda.reset_peak_memory_stats(self.device)
             dec = self.stack.decoder(self, chunk)
+            if debug:
+                torch.cuda.synchronize(self.device)
+                a1 = torch.cuda.memory_allocated(self.device)
             for key, f in dec.run().items():
                 self.x_found[key] = f
                 self.stats.tokens += f.generated
+            if debug:
+                torch.cuda.synchronize(self.device)
+                peak = torch.cuda.max_memory_allocated(self.device)
+                log.debug(
+                    "x_flush chunk: %d groups %d prompts; held %.2f GiB; estimate %.2f GiB (kv %.2f extra %.2f lm %.2f); "
+                    "allocated before %.2f, after init %.2f, peak %.2f GiB",
+                    len(chunk),
+                    sum(len(g.prompts) for g in chunk),
+                    held / 2**30,
+                    est / 2**30,
+                    kv / 2**30,
+                    extra / 2**30,
+                    lm / 2**30,
+                    a0 / 2**30,
+                    a1 / 2**30,
+                    peak / 2**30,
+                )
             del dec, chunk
             self.x_chunks += 1
         self.torch.cuda.synchronize(self.device)
@@ -853,17 +892,20 @@ class Scorer:
         kv = decode.chunk_bytes(groups, self._x_per_tok, self.stack.chunk_extra_bytes(self.model, groups))
         return kv + decode.lm_bytes(groups, self.vocab_n, self.cfg.lm_rows)
 
-    def _x_chunks(self, groups: list):
+    def _x_chunks(self, groups: list, reserve: int = 0):
         """the held groups -> chunks decoded together, each under the decoder budget as the decoder will allocate it
-        (_x_chunk_bytes: the padded chunk, not the sum of the groups); a group over the budget alone is split into runs of its
-        prompts. The groups' own references to the captures are dropped as they are split, so a prefix's K/V is freed once the
-        last run that reads it has copied it."""
-        budget = (getattr(self.model, "_decoder_budget_gib", None) or self.cfg.decoder_budget_gib) * 2**30
+        (_x_chunk_bytes: the padded chunk, not the sum of the groups) next to what stays alive while it decodes: the captures of
+        the groups not yet decoded (the 2026-12-28 Qwen4 out-of-memory: 2.8 GiB held, a 2.9 GiB chunk cut as if alone) and
+        `reserve`. A group over the budget alone is split into runs of its prompts. The groups' own references to the captures
+        are dropped as they are split, so a prefix's K/V is freed once the last run that reads it has copied it."""
+        budget = (getattr(self.model, "_decoder_budget_gib", None) or self.cfg.decoder_budget_gib) * 2**30 - reserve
+        waiting = sum(self._x_group_bytes(g) for g in groups)  # the captures of the groups not started yet
         chunk: list = []
         while groups:
             g = groups.pop(0)
+            waiting -= self._x_group_bytes(g)
             for part in self._x_split(g, budget):
-                if chunk and self._x_chunk_bytes(chunk + [part]) > budget:
+                if chunk and self._x_chunk_bytes(chunk + [part]) + waiting > budget:
                     yield chunk
                     chunk = []
                 chunk.append(part)
