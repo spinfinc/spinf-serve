@@ -66,6 +66,10 @@ Each axis starts small, doubles while the server answers 200, stops at the serve
 bisects between the last 200 and the first refusal. The report gives the largest value that worked, the first refusal's
 status and code, and the time and tokens per second of the largest call.
 
+Run the sweeps against an engine nobody else is using. The server runs one call at a time, and the largest steps hold the
+GPU for minutes (2,560 sixteen-token slots took 225 s on a 24 GB card): every other client's calls wait in the queue past
+their deadline and fail. The feature cases are small (a few seconds each) and can run against a shared server.
+
 | axis | the request | grows |
 |---|---|---|
 | `content_tokens` | one input, one question | the content, up to the configured content limit |
