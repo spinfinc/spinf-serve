@@ -40,6 +40,12 @@ other inputs, and packed in reverse order ([QWEN4.md §12.3](QWEN4.md)). The mod
 a dense model's (a routing decision at the edge flips with the other questions on the same content); what the engine
 guarantees is that the same request gets the same answer, in every process ([probe.md](probe.md#the-feature-matrix)).
 
+For pure scoring and classification a dense model still reads more steadily: a mixture of experts routes every token, and a
+routing decision at the edge moves a probability more than a dense model's rounding does, so on our index-style reads
+Qwen3.8-27B and Gemma 4 12B give tighter day-to-day numbers. What Qwen4 offers is the ratio: quality within a point of the
+FP8 original at well above a dense 27B's throughput on the same card (the dense Qwen3.8 stack reads 15,200 tokens/s where
+Qwen4 computes 21,800, [QWEN4.md §4](QWEN4.md)).
+
 ## Two readings
 
 Qwen4 is an instruction-tuned model. Inside its chat template it answers as an assistant; outside it, with the special
