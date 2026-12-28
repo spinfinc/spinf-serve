@@ -274,6 +274,7 @@ class ScoreService:
             packed, busy = st.tokens - tok0, st.busy_s - busy0
             peak = torch.cuda.max_memory_allocated(self.scorer.device) / 2**30
             reserved = torch.cuda.memory_reserved(self.scorer.device) / 2**30
+            x_chunks = self.scorer.x_chunks  # read under the lock: the next call resets it
             self._check_peak()
         out = compiler.assemble(c, req, scores, extracted)
         info = self.info()
@@ -296,10 +297,10 @@ class ScoreService:
         }
         if extracted:
             out["timing"]["extract_wall_s"] = round(x_wall, 3)
-            out["timing"]["decode_chunks"] = self.scorer.x_chunks
+            out["timing"]["decode_chunks"] = x_chunks
         out["memory"] = {"peak_gib": round(peak, 2), "reserved_gib": round(reserved, 2)}
         out["engine"] = info
-        log.info("score: %s: %.2f GiB peak (%.2f reserved), %.2f s, %d decode chunks", shape, peak, reserved, wall, self.scorer.x_chunks)
+        log.info("score: %s: %.2f GiB peak (%.2f reserved), %.2f s, %d decode chunks", shape, peak, reserved, wall, x_chunks)
         return out
 
     @staticmethod

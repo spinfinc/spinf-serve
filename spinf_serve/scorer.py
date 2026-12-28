@@ -832,7 +832,6 @@ class Scorer:
                 lm = decode.lm_bytes(chunk, self.vocab_n, self.cfg.lm_rows)
                 torch.cuda.synchronize(self.device)
                 a0 = torch.cuda.memory_allocated(self.device)
-                torch.cuda.reset_peak_memory_stats(self.device)
             dec = self.stack.decoder(self, chunk)
             if debug:
                 torch.cuda.synchronize(self.device)
@@ -842,10 +841,10 @@ class Scorer:
                 self.stats.tokens += f.generated
             if debug:
                 torch.cuda.synchronize(self.device)
-                peak = torch.cuda.max_memory_allocated(self.device)
+                peak = torch.cuda.max_memory_allocated(self.device)  # the call's peak so far (the service resets it per call)
                 log.debug(
                     "x_flush chunk: %d groups %d prompts; held %.2f GiB; estimate %.2f GiB (kv %.2f extra %.2f lm %.2f); "
-                    "allocated before %.2f, after init %.2f, peak %.2f GiB",
+                    "allocated before %.2f, after init %.2f, call peak so far %.2f GiB",
                     len(chunk),
                     sum(len(g.prompts) for g in chunk),
                     held / 2**30,
