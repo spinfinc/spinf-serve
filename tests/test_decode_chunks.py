@@ -19,8 +19,10 @@ class Stub:
 
     class cfg:
         decoder_budget_gib = 4.0
+        lm_rows = 1024
 
     _x_per_tok = {0: 1024}  # one K/V layer, 1 KiB per token
+    vocab_n = 256  # the lm head's transient per live row: 1 KiB of log-probs (decode.lm_bytes)
 
     _x_group_bytes = Scorer._x_group_bytes
     _x_chunk_bytes = Scorer._x_chunk_bytes
@@ -37,7 +39,7 @@ def group(P: int, n_prompts: int, max_tokens: int, T: int = 8) -> decode.Group:
 
 def test_groups_under_the_budget_decode_together():
     s = Stub()
-    gs = [group(1000, 2, 16) for _ in range(3)]  # (1000 + 16 + 2 x 6 x 17) KiB each ~ 1.2 MiB
+    gs = [group(1000, 2, 16) for _ in range(3)]  # (1000 + 16 + 2 x 6 x 17) KiB each + 36 KiB of lm head ~ 1.2 MiB
     s.cfg.decoder_budget_gib = 4 * MIB / 2**30
     chunks = list(s._x_chunks(list(gs)))
     assert [len(c) for c in chunks] == [3]
@@ -54,13 +56,32 @@ def test_a_chunk_costs_what_the_padded_decoder_allocates():
     searched, generated = group(4000, 5, 16, T=42), group(4000, 2, 64, T=42)
     own = s._x_group_bytes(searched) + s._x_group_bytes(generated)
     both = s._x_chunk_bytes([searched, generated])
-    # padded: G=2 x (prefix 4000 + templates 210 + Q 30 x S 65) KiB; alone each equals its group_bytes
-    assert both == 2 * (4000 + 210 + 30 * 65) * 1024 and both > own
-    assert s._x_chunk_bytes([searched]) == s._x_group_bytes(searched)
-    assert s._x_chunk_bytes([generated]) == s._x_group_bytes(generated)
-    s.cfg.decoder_budget_gib = (own + 1024) / 2**30  # the sum fits, the padded chunk does not
+    # padded: G=2 x (prefix 4000 + templates 210 + Q 30 x S 65) KiB + the lm head over the 60 live rows (3 x 60 KiB); alone each
+    # equals its group_bytes plus its own lm head rows
+    assert both == 2 * (4000 + 210 + 30 * 65) * 1024 + 3 * 60 * 1024 and both > own
+    assert s._x_chunk_bytes([searched]) == s._x_group_bytes(searched) + 3 * 30 * 1024
+    assert s._x_chunk_bytes([generated]) == s._x_group_bytes(generated) + 3 * 12 * 1024
+    s.cfg.decoder_budget_gib = (own + 3 * 42 * 1024 + 1024) / 2**30  # the sum fits, the padded chunk does not
     chunks = list(s._x_chunks([searched, generated]))
     assert [[len(g.prompts) for g in c] for c in chunks] == [[5], [2]]
+
+
+def test_the_lm_head_transient_counts_against_the_decoder_budget():
+    """the Qwen4 OOM of 2026-12-28: 230 one-token text slots over 27 news articles came as chunks of ~47 prompts whose K/V fit
+    the 3.5 GiB budget, and the lm head then read 283 live rows x 248k vocab (0.8 GiB) next to them. The transient is the
+    log-probs of every live row plus one lm_rows chunk's logits and log-softmax; with it, the chunks hold fewer prompts"""
+    s = Stub()
+    s.vocab_n, s.cfg.lm_rows = 248_320, 1024
+    gs = [group(1500, 10, 1, T=12) for _ in range(5)]  # 50 one-token prompts: 300 live rows after step 0
+    assert decode.lm_bytes(gs, 248_320, 1024) == 248_320 * 4 * (300 + 2 * 300)
+    assert decode.lm_bytes(gs, 248_320, 256) == 248_320 * 4 * (300 + 2 * 256)  # a chunk reads lm_rows rows at most
+    kv = decode.chunk_bytes(gs, s._x_per_tok)
+    assert s._x_chunk_bytes(gs) == kv + decode.lm_bytes(gs, 248_320, 1024)
+    whole = s._x_chunk_bytes(gs)
+    s.cfg.decoder_budget_gib = (whole - 1) / 2**30  # the K/V alone (8.5 MiB) would fit many times over: the lm head rows decide
+    chunks = list(s._x_chunks(list(gs)))
+    assert [len(c) for c in chunks] == [4, 1] and all(s._x_chunk_bytes(c) < whole for c in chunks)
+    assert sorted(p[0].key for c in chunks for g in c for p in g.prompts) == sorted(p[0].key for g in gs for p in g.prompts)
 
 
 def test_hybrid_chunk_extra_bytes_match_the_decoder_buffers():

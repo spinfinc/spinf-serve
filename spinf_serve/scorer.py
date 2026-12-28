@@ -846,10 +846,12 @@ class Scorer:
 
     def _x_chunk_bytes(self, groups: list) -> int:
         """the decoder's memory for groups decoded together: decode.Decoder pads them to the chunk's largest prompt count,
-        max_tokens, template total and prefix (decode.chunk_bytes), so this is more than the sum of their group_bytes"""
+        max_tokens, template total and prefix (decode.chunk_bytes), so this is more than the sum of their group_bytes; plus the
+        lm head's log-probs over every live row at a step (decode.lm_bytes)"""
         from spinf_serve import decode
 
-        return decode.chunk_bytes(groups, self._x_per_tok, self.stack.chunk_extra_bytes(self.model, groups))
+        kv = decode.chunk_bytes(groups, self._x_per_tok, self.stack.chunk_extra_bytes(self.model, groups))
+        return kv + decode.lm_bytes(groups, self.vocab_n, self.cfg.lm_rows)
 
     def _x_chunks(self, groups: list):
         """the held groups -> chunks decoded together, each under the decoder budget as the decoder will allocate it

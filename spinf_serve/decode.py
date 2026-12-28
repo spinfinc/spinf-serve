@@ -331,13 +331,13 @@ class Decoder:
             if prof:
                 torch.cuda.synchronize(sc.device)
             t1 = _t.perf_counter()
+            lp = None  # this step's log-probs are read: the next step's take their place, not a second [rows, vocab] fp32 beside them
             h = self._forward(tokens.to(sc.device))  # [G, Q, hidden]
             alive = sorted(s for sl in rows.values() for s in sl)
             row_of = {s: k for k, s in enumerate(alive)}
             hh = h.reshape(G * Q, -1)[torch.tensor(alive, device=sc.device)]
-            rr = sc.cfg.lm_rows
             with torch.no_grad():
-                lp = torch.cat([sc._logprobs(hh[s : s + rr]) for s in range(0, hh.shape[0], rr)])
+                lp = lm_logprobs(sc, hh)
             if prof:
                 torch.cuda.synchronize(sc.device)
                 t_cpu += t1 - t0
@@ -400,6 +400,31 @@ class Decoder:
             return out.last_hidden_state
         finally:
             _CURRENT[0] = None
+
+
+def lm_logprobs(sc, hh):
+    """the lm head over the live rows [n, hidden] -> log-probs [n, vocab] fp32, lm_rows rows at a time (Scorer._logprobs, the
+    scoring pass's GEMM) written into one buffer: the transient next to the result is one chunk's logits and log-softmax, not a
+    concatenation copy of the whole (lm_bytes)"""
+    torch = sc.torch
+    rr = sc.cfg.lm_rows
+    n = hh.shape[0]
+    if n <= rr:
+        return sc._logprobs(hh)
+    out = torch.empty((n, sc.vocab_n), dtype=torch.float32, device=hh.device)
+    for s in range(0, n, rr):
+        out[s : s + rr] = sc._logprobs(hh[s : s + rr])
+    return out
+
+
+def lm_bytes(groups: list[Group], vocab: int, lm_rows: int) -> int:
+    """the lm head's transient at a decode step, next to chunk_bytes: the log-probs of every live row ([G x Q, vocab] fp32: after
+    step 0 every slot of every prompt can be live) plus, while a chunk of lm_rows rows is read, its logits and log-softmax (fp32
+    each, lm_logprobs). The Qwen4 OOM of 2026-12-28: 230 one-token slots of a news call came as chunks of ~47 prompts under the
+    3.5 GiB decoder budget, and each step read 283 rows x 248k vocab: 0.8 GiB that the budget did not count, on a card with
+    4.2 GiB above the model's idle footprint"""
+    rows = len(groups) * max(len(g.prompts) for g in groups) * ex.BEAM
+    return vocab * 4 * (rows + 2 * min(rows, lm_rows))
 
 
 def chunk_bytes(groups: list[Group], per_tok_kv: dict, extra: int = 0) -> int:
