@@ -1,6 +1,7 @@
-# The Qwen4 MoE stack: Qwen4-35B-A3B on one 24 GB card (in progress)
+# The Qwen4 MoE stack: Qwen4-35B-A3B on one 24 GB card
 
-This document records the port of Qwen4-35B-A3B, a mixture-of-experts model, to spinf-serve. **Status: the whole model runs on
+This document records the port of Qwen4-35B-A3B, a mixture-of-experts model, to spinf-serve, section by section as it was
+built (the summary is [qwen4-35b-a3b.md](qwen4-35b-a3b.md)). **Status: the whole model runs on
 one 24 GB card through two batch-invariant paths: the slow reference path (§4: plain bf16 GEMMs in fixed row chunks, experts
 dequantized per hit, 2,400 tokens/s) and the fast path (§10: a grouped W4A8 Triton kernel for the experts, block-scaled int8
 GEMMs for the dense projections, the elementwise work compiled). The log-probs agree with vLLM's only to the precision the model
@@ -10,8 +11,8 @@ computes 21.8k packed tokens/s through the server on the decider100 job list aft
 the second, §11; 1.5x vLLM's pure-compute rate, 1.8-2.0x vLLM in wall time on the same list, short of the 23k computed
 tokens/s aimed at), bit-identical across batch compositions, and equal to the slow path on the eleven task-level sets within
 the model's own noise (§10.5, §12.5). Extraction and generation decode through the scoring pass's own kernels, bit-identical
-to it (§14, 0.1.8).** Images and video are not written; the manifest
-`spinf/qwen4-35b-a3b-int4` stays `planned` without a pinned revision. The code is `models/qwen4moe/` (`config.py`,
+to it (§14, 0.1.8).** Images and video are not written. The manifest `spinf/qwen4-35b-a3b-int4` pins the published
+checkpoint's revision; the stack ships since 0.1.4. The code is `models/qwen4moe/` (`config.py`,
 `weights.py`, `hc.py`, `ple.py`, `moe.py`, `indexer.py` on the host; `model.py` the GPU model; `qwen4.py` the Stack); the tests
 `tests/test_qwen4_*.py` (`test_qwen4_gpu.py` opt-in, on the checkpoint); the measurement script `scripts/qwen4_score.py`.
 
@@ -238,8 +239,7 @@ floor itself and that the path is batch-invariant, which is the property the eng
 Images and video, CUDA graphs around the scoring pass (the fast path's per-layer launch overhead; the decoding step has them,
 §14), the `dense_cache` knob on the fast path (slow path only: +1.4 GB; the fast path never dequantizes), the quality gate of the
 plan in its task-level form beyond the four sets of §10.5, and the empty-floor reading for the engine in the lab harness (§10.5:
-a lab-side change). The manifest stays `planned`; the checkpoint is not published. Also pending: a page-cache warm of the n-gram
-shards at engine start (§10.4). Extraction decoding was here until 0.1.8 (§14).
+a lab-side change). Also pending: a page-cache warm of the n-gram shards at engine start (§10.4). Extraction decoding was here until 0.1.8 (§14).
 
 ## 9. Where the slow path spends its time (the profile before the fast path)
 

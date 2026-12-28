@@ -20,6 +20,8 @@ switching between the two is a base URL and a key.
 - [Prompt packs](prompt-packs.md): ready-made question sets from this and other repositories, in the same call as yours.
 - [Probe](probe.md): check every feature of a running server and measure a deployment's limits (content length, inputs
   per call, extraction slots, generation, concurrency) with `spinf-serve probe`.
+- [Qwen4-35B-A3B on one 24 GB card](qwen4-35b-a3b.md): the mixture-of-experts model on one card: speed against vLLM, quality
+  against the original, the two readings, how to run it.
 - [FAQ](faq.md).
 
 ## Guides
@@ -47,7 +49,8 @@ How the engine works and the measurements behind its design, for people evaluati
   tensor cores with the outlier split, images, extraction, memory bounds.
 - [The Qwen4 MoE stack](QWEN4.md): the port of Qwen4-35B-A3B (experts, hyper-connections, n-gram embedding, indexed attention):
   the whole model on one 24 GB card through a batch-invariant fast path (a grouped W4A8 expert kernel, block-scaled int8 GEMMs),
-  options scoring only; why log-prob parity with vLLM stops at a nat for this model and the task-level gate used instead.
+  scoring, extraction and generation; why log-prob parity with vLLM stops at a nat for this model and the task-level gate used
+  instead; the chat frame and the two readings.
 - [Extraction](EXTRACTION.md): slots decoded from the same read as the questions: the search, the batched decoder, what a slot costs,
   video frames against text.
 

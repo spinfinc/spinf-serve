@@ -141,6 +141,7 @@ adds yours. Format, request fields and sources: [docs/prompt-packs.md](docs/prom
 | `spinf/gemma-4-12b-fp8` (default) | Google Gemma 4 12B, FP8 with static activation scales | one 24 GB | text, images, audio, video |
 | `spinf/gemma-4-31b-fp8` | Google Gemma 4 31B, FP8 static | one 48 GB | text, images, video |
 | `spinf/qwen3.8-27b-int4` | Qwen3.8-27B, GPTQ int4 | one 24 GB | text, images, video |
+| `spinf/qwen4-35b-a3b-int4` | Qwen4-35B-A3B, a 35B mixture of experts (3B active): GPTQ int4 experts, int8 dense, fp8 n-gram table in host RAM | one 24 GB | text; 21.8k tokens/s on a 4090 ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)) |
 | `spinf/pplx-decider-v1-27b-int4` | Perplexity pplx-decider-v1-27b, GPTQ int4: a decision model with a 255-code readout | one 24 GB | text; scores only, with its own prompts and packs |
 
 Each is a checkpoint we quantized and calibrated, published on the [Hugging Face Hub](https://huggingface.co/spinf)
@@ -156,12 +157,12 @@ a supported architecture family runs by its path, quantized at load time.
 probabilities you can act on, few-shot classification, sentiment, survey coding, moderation, intent routing); and the
 engineering documents on how the engine works ([architecture](docs/ARCHITECTURE.md),
 [batch invariance](docs/BATCH_INVARIANCE.md), [precision](docs/PRECISION.md), [the Qwen stack](docs/QWEN.md),
-[extraction](docs/EXTRACTION.md)).
+[Qwen4-35B-A3B on one 24 GB card](docs/qwen4-35b-a3b.md) and [its port](docs/QWEN4.md), [extraction](docs/EXTRACTION.md)).
 
 ## Status
 
 Version 0.1. The engine (scoring, extraction, generation, media, batch invariance, the two model stacks) is complete
-and parity-tested against recorded references; the server speaks the public API of the hosted service; the four
+and parity-tested against recorded references; the server speaks the public API of the hosted service; the five
 checkpoints are public. What is still missing is listed in [docs/README.md](docs/README.md#status).
 
 Questions, ideas and bugs go to the [issues](https://github.com/spinfinc/spinf-serve/issues) of this repository.
